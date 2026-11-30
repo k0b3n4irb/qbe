@@ -1428,6 +1428,59 @@ static int fused_cmp_op;    /* the comparison opcode */
 static Ref fused_cmp_r0;    /* first operand */
 static Ref fused_cmp_r1;    /* second operand */
 
+/* Lot A (2026-11-30): what A and the flags hold, kept where four rules
+ * forgot it.
+ *   (i)   `and x, K` whose only use is the block's jnz is emitted by
+ *         emitjmp as `lda x / bit.w #K / beq|bne`: an immediate `bit` sets
+ *         Z as `and` does and writes nothing else, so A still holds x on
+ *         both ways out and peephole_xflow drops their reloads of it
+ *         (QBE_NO_AND_BIT=1);
+ *   (ii)  peephole_xflow keeps the slot A equals across `sep` / `rep` of
+ *         the widths alone (QBE_NO_XFLOW_WIDTH=1);
+ *   (iii) pp_nz_dead_after follows an unconditional `jmp @L` to L and
+ *         walks over a `sep` / `rep` that leaves N and Z alone
+ *         (QBE_NO_NZ_FOLLOW=1).
+ * QBE_LOTA_COUNT=1 turns the four off and prints, on stderr, one line a
+ * candidate (`lotA <rule> <function>`): what each would take, the code
+ * unchanged. QBE_LOTA_FAULT=i|ii|iii|iv are the provoked faults: (i) fused
+ * even when the and's result has another use, (ii) an 8-bit `lda` not
+ * forgetting A, (iii) a conditional branch walked over as if it read no
+ * flag, (iv) a branch to `+` bound past the `+<tab>` line it names.
+ *   (iv)  peephole_xflow reads an instruction on a `+` line (`+<tab>lda.w
+ *         #1`, a 0 / 1 made by a compare) as the label and the instruction
+ *         it is, instead of leaving the whole function alone
+ *         (QBE_NO_XFLOW_PLUS=1). Added during the lot: the count of step 1
+ *         had assumed xflow ran on the bench's functions, and it did not. */
+static int fused_bit;           /* 1 if an `and x, K` is folded into the jnz */
+static Ref fused_bit_r;         /* x */
+static unsigned fused_bit_k;    /* K, 16 bits */
+
+static int
+lota_env(const char *name, int *cache)
+{
+    if (*cache < 0)
+        *cache = getenv(name) != 0;
+    return *cache;
+}
+
+static int lota_count_c = -1, lota_no_i_c = -1, lota_no_ii_c = -1, lota_no_iii_c = -1;
+
+static int lota_count(void) { return lota_env("QBE_LOTA_COUNT", &lota_count_c); }
+
+static int
+lota_fault(const char *rule)
+{
+    const char *f = getenv("QBE_LOTA_FAULT");
+    return f && strcmp(f, rule) == 0;
+}
+
+/* the rule is on: its switch is not set, and the count mode is not asked */
+static int lota_on_i(void) { return !lota_env("QBE_NO_AND_BIT", &lota_no_i_c) && !lota_count(); }
+static int lota_on_ii(void) { return !lota_env("QBE_NO_XFLOW_WIDTH", &lota_no_ii_c) && !lota_count(); }
+static int lota_on_iii(void) { return !lota_env("QBE_NO_NZ_FOLLOW", &lota_no_iii_c) && !lota_count(); }
+static int lota_no_iv_c = -1;
+static int lota_on_iv(void) { return !lota_env("QBE_NO_XFLOW_PLUS", &lota_no_iv_c) && !lota_count(); }
+
 /* Tail call optimization state (per block) */
 static Ins *tail_call_ins;        /* Pointer to the tail-call Ocall, or NULL */
 static Ins *tail_call_first_arg;  /* Pointer to first Oarg of the tail call */
@@ -8747,16 +8800,23 @@ emitjmp(Blk *b, Fn *fn)
             Ref jarg = fused_nz32 ? fused_cmp_r0 : b->jmp.arg;
             int kl = fused_nz32;
             fused_nz32 = 0;
-            emitload(jarg, fn);
-            if (kl) {
-                emitop2_high("ora", jarg, fn);
-                acache_invalidate();
+            if (fused_bit) {
+                /* lot A (i): Z = (x & K) == 0, A keeps x for the edges */
+                fused_bit = 0;
+                emitload(fused_bit_r, fn);
+                fprintf(outf, "\tbit.w #%u\n", fused_bit_k);
+            } else {
+                emitload(jarg, fn);
+                if (kl) {
+                    emitop2_high("ora", jarg, fn);
+                    acache_invalidate();
+                }
+                /* Only emit cmp.w #0 when A-cache hit skipped the lda.
+                 * When emitload actually emitted an lda, Z flag is already
+                 * correctly set from the loaded value. */
+                else if (!last_load_emitted)
+                    fprintf(outf, "\tcmp.w #0\n");
             }
-            /* Only emit cmp.w #0 when A-cache hit skipped the lda.
-             * When emitload actually emitted an lda, Z flag is already
-             * correctly set from the loaded value. */
-            else if (!last_load_emitted)
-                fprintf(outf, "\tcmp.w #0\n");
             if (b->s1 == b->link) {
                 /* True branch falls through - invert: branch on zero to s2 */
                 branch_fork();
@@ -9346,6 +9406,7 @@ leave:
 }
 
 static int pp_nz_dead_after(char **ln, int nl, int i);
+static int pp_nz_dead_after_m(char **ln, int nl, int i, int follow);
 
 /* Is the line before i (the previous one still there) a label? */
 static int
@@ -9447,7 +9508,9 @@ peephole(char **ln, int nl)
                         || (!getenv("QBE_NO_PEEP_AFLOW") && pp_nz_dead_after(ln, nl, j2))) {
                         ln[j2] = 0;
                         removed++;
-                    }
+                    } else if (lota_count() && !getenv("QBE_NO_PEEP_AFLOW")
+                               && pp_nz_dead_after_m(ln, nl, j2, 1))
+                        fprintf(stderr, "lotA iii %s\n", eq_swap_fn ? eq_swap_fn->name : "?");
                 }
             }
 
@@ -9990,21 +10053,72 @@ static int pp_a_and_flags_dead_at(char **ln, int nl, int n);
  * A block label `@name:` is walked through (A6a R3): the question is about
  * the way that falls into it, and others joining there bring their own
  * flags. (Only N and Z: for a load or a transfer that is all the line
- * changes.) */
+ * changes.) Lot A (iii) widens the walk: nz_walk below. */
+
+/* The `@L:` line a `jmp @L` names, or -1. */
 static int
-pp_nz_dead_after(char **ln, int nl, int i)
+pp_jmp_target(char **ln, int nl, const char *name)
+{
+    size_t tl = strlen(name);
+    int k;
+
+    for (k = 0; k < nl; k++)
+        if (ln[k] && ln[k][0] == '@' && strncmp(ln[k], name, tl) == 0 && strcmp(ln[k] + tl, ":") == 0)
+            return k;
+    return -1;
+}
+
+/* The line a branch's target names: `@L` (its `@L:` line) or `+`, `++`...
+ * (the next line made of those pluses alone, after line i); -1 if none. */
+static int
+nz_branch_target(char **ln, int nl, int i, const char *o)
+{
+    size_t tl;
+    int k;
+
+    if (!o)
+        return -1;
+    if (o[0] == '@')
+        return pp_jmp_target(ln, nl, o);
+    tl = strspn(o, "+");
+    if (tl == 0 || o[tl] != 0)
+        return -1;
+    for (k = i + 1; k < nl; k++)
+        if (ln[k] && strspn(ln[k], "+") == tl && ln[k][tl] == 0)
+            return k;
+    return -1;
+}
+
+/* The walk of pp_nz_dead_after from line j0 on. needz: Z must be shown
+ * dead too (else N alone). With `follow` (lot A (iii)): an unconditional
+ * `jmp` is walked on at its target, an anonymous label line like a block
+ * label, a `sep` / `rep` without the N ($80) and Z ($02) bits passes, a
+ * `bit #imm` sets Z (N stays the load's: the walk goes on for N alone),
+ * and once Z is no longer asked, a conditional branch that does not read N
+ * (beq bne bcc bcs bvc bvs) asks N dead at its target too (*depth* 2 at
+ * most), then goes on along the fall. A jmp leaves this line for L alone,
+ * and the others that join at L bring their own flags, as at a block
+ * label. A `bvs` of a jump table's dispatch is never reached: the `tax`
+ * before it sets N and Z and ends the walk. */
+static int
+nz_walk(char **ln, int nl, int j0, int needz, int follow, int depth)
 {
     static const char *pass[] = { "sta", "stz", "stx", "sty", "clc", "sec",
         "pha", "phx", "phy", "nop", 0 };
+    static const char *condbr[] = { "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", 0 };
     static const char *setnz[] = { "lda", "ldx", "ldy", "and", "ora", "eor",
         "adc", "sbc", "cmp", "cpx", "cpy", "inx", "iny", "dex", "dey",
         "tax", "tay", "txa", "tya", "tyx", "txy", "pla", "plx", "ply", 0 };
     int j, n, q;
 
-    for (j = pp_next(ln, nl, i), n = 0; j < nl && n < 8; j = pp_next(ln, nl, j), n++) {
+    for (j = j0, n = 0; j < nl && n < 8; j = pp_next(ln, nl, j), n++) {
         const char *lj = ln[j];
+        if (!lj)
+            continue;
         if (lj[0] == '@' && lj[strlen(lj) - 1] == ':')
             continue;                   /* a block label: the fall-through goes on */
+        if (follow && lj[0] == '+' && lj[strspn(lj, "+")] == 0)
+            continue;                   /* (iii) an anonymous label, the same */
         if (lj[0] != '\t')
             return 0;                   /* an anonymous label, or a line not known */
         for (q = 0; setnz[q]; q++)
@@ -10014,6 +10128,34 @@ pp_nz_dead_after(char **ln, int nl, int i)
             || strcmp(lj, "\tasl a") == 0 || strcmp(lj, "\tlsr a") == 0
             || strcmp(lj, "\trol a") == 0 || strcmp(lj, "\tror a") == 0)
             return 1;
+        if (follow) {
+            const char *o = pp_operand(lj);
+            if (pp_is(lj, "jmp") && o && o[0] == '@') {
+                int k = pp_jmp_target(ln, nl, o);
+                if (k < 0)
+                    return 0;
+                j = k;                  /* the walk goes on after L */
+                continue;
+            }
+            if ((pp_is(lj, "sep") || pp_is(lj, "rep")) && o && strncmp(o, "#$", 2) == 0
+                && (strtol(o + 2, 0, 16) & 0x82) == 0)
+                continue;
+            if (pp_is(lj, "bit") && o && o[0] == '#') {
+                needz = 0;              /* Z is bit's now; N is still the load's */
+                continue;
+            }
+            for (q = 0; condbr[q]; q++)
+                if (pp_is(lj, condbr[q]))
+                    break;
+            if (condbr[q] && lota_fault("iii"))
+                continue;               /* the provoked fault: a branch read as flag-blind */
+            if (condbr[q] && !needz && !pp_is(lj, "bmi") && !pp_is(lj, "bpl")) {
+                int k = nz_branch_target(ln, nl, j, o);
+                if (k < 0 || depth >= 2 || !nz_walk(ln, nl, k, 0, follow, depth + 1))
+                    return 0;
+                continue;               /* the target is settled: the fall goes on */
+            }
+        }
         for (q = 0; pass[q]; q++)
             if (pp_is(lj, pass[q]))
                 break;
@@ -10021,6 +10163,18 @@ pp_nz_dead_after(char **ln, int nl, int i)
             return 0;
     }
     return 0;
+}
+
+static int
+pp_nz_dead_after_m(char **ln, int nl, int i, int follow)
+{
+    return nz_walk(ln, nl, pp_next(ln, nl, i), 1, follow, 0);
+}
+
+static int
+pp_nz_dead_after(char **ln, int nl, int i)
+{
+    return pp_nz_dead_after_m(ln, nl, i, lota_on_iii());
 }
 
 /* Is the accumulator 16 bits wide at line t? The nearest `rep` / `sep` of
@@ -10591,6 +10745,13 @@ xf_slot(const char *op, int *off)
     return 's';
 }
 
+/* lot A (ii): a `sep` / `rep` of the widths alone writes no bit of A */
+static int
+xf_width_only(const char *op)
+{
+    return op && (strcmp(op, "#$20") == 0 || strcmp(op, "#$10") == 0 || strcmp(op, "#$30") == 0);
+}
+
 static int
 xf_meet(int a, int b)
 {
@@ -10599,6 +10760,21 @@ xf_meet(int a, int b)
     if (b == XF_TOP)
         return a;
     return a == b ? a : XF_NONE;
+}
+
+/* the A half's rule: `lda S` goes when A equals S on every way in (the state
+ * `ina`), the accumulator is 16 bits and N and Z of the load are dead */
+static int
+xf_lda_goes(char **ln, int nl, int i, const int *ina, const int *a8v, const int *kind,
+            const int *offv, int stages_r9, int follow)
+{
+    int sk, so;
+
+    return ln[i] && ln[i][0] == '\t' && pp_is(ln[i], "lda") && ina[i] >= 0 && !a8v[i]
+        && (sk = xf_slot(pp_operand(ln[i]), &so)) != 0
+        && kind[ina[i]] == sk && offv[ina[i]] == so
+        && !getenv("QBE_NO_PEEP_AFLOW") && pp_nz_dead_after_m(ln, nl, i, follow)
+        && !(stages_r9 && i > 0 && pp_label_before(ln, i));
 }
 
 static int
@@ -10613,8 +10789,8 @@ peephole_xflow(char **ln, int nl)
     static const char *writes_x[] = { "ldx", "tax", "tsx", "tyx", "plx", "inx", "dex",
         "mvn", "mvp", "jsl", "jsr", "plp", "rti", "brk", "cop", 0 };
     static const char *cond[] = { "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs", 0 };
-    int *tgt, *fall, *ina, *inx, *a8v, *kind, *offv;
-    int i, k, changed, removed = 0, a8, nslot = 0, cap = 0;
+    int *tgt, *fall, *ina, *inx, *a8v, *kind, *offv, *ina2 = 0, *inx2 = 0;
+    int i, k, changed, removed = 0, a8, nslot = 0, cap = 0, npass, pass;
     const char *l, *op;
     size_t plus;
 
@@ -10644,7 +10820,16 @@ peephole_xflow(char **ln, int nl)
         if (plus) {
             if (l[plus] == 0)
                 continue;
-            goto leave;                 /* an instruction on a `+` line: not read here */
+            /* an instruction on a `+` line (`+<tab>lda.w #1`, a 0 / 1
+             * made by a compare): lot A (iv) reads it as the label and
+             * the instruction it is; the line itself is never removed
+             * (the removals below take tab lines only) */
+            if (l[plus] != '\t' || !lota_on_iv()) {
+                if (l[plus] == '\t' && lota_count())
+                    fprintf(stderr, "lotA iv %s\n", eq_swap_fn ? eq_swap_fn->name : "?");
+                goto leave;
+            }
+            l += plus;
         }
         if (l[0] != '\t')
             continue;
@@ -10675,7 +10860,9 @@ peephole_xflow(char **ln, int nl)
             } else if (op[0] == '+' && strspn(op, "+") == strlen(op)) {
                 size_t tl = strlen(op);
                 for (k = i + 1; k < nl; k++)
-                    if (ln[k] && strspn(ln[k], "+") == tl && ln[k][tl] == 0)
+                    if (ln[k] && strspn(ln[k], "+") == tl
+                        && (ln[k][tl] == 0
+                            || (ln[k][tl] == '\t' && lota_on_iv() && !lota_fault("iv"))))
                         break;
             } else
                 goto leave;
@@ -10690,122 +10877,140 @@ peephole_xflow(char **ln, int nl)
     kind = emalloc(cap * sizeof *kind);
     offv = emalloc(cap * sizeof *offv);
 
-    ina[0] = inx[0] = XF_NONE;          /* nothing is known at the entry */
-    do {
-        changed = 0;
-        for (i = 0; i < nl; i++) {
-            int a = ina[i], x = inx[i], sk, so, id, w;
+    /* lot A (ii): the analysis is run with the widths kept (keepw) when
+     * the rule is on; under QBE_LOTA_COUNT it runs twice, without (what
+     * the removals below use) and with (ina2 / inx2, what they count) */
+    npass = lota_count() ? 2 : 1;
+    if (npass == 2) {
+        ina2 = emalloc(2 * nl * sizeof *ina2);
+        inx2 = ina2 + nl;
+        for (i = 0; i < nl; i++)
+            ina2[i] = inx2[i] = XF_TOP;
+    }
+    for (pass = 0; pass < npass; pass++) {
+        int *ia = pass ? ina2 : ina, *ix = pass ? inx2 : inx;
+        int keepw = pass ? 1 : lota_on_ii();
+        ia[0] = ix[0] = XF_NONE;          /* nothing is known at the entry */
+        do {
+            changed = 0;
+            for (i = 0; i < nl; i++) {
+                int a = ia[i], x = ix[i], sk, so, id, w;
 
-            if (a == XF_TOP && x == XF_TOP)
-                continue;               /* not reached yet */
-            l = ln[i];
-            if (l && l[0] == '\t') {
-                op = pp_operand(l);
-                sk = xf_slot(op, &so);
-                id = XF_NONE;
-                if (sk) {
-                    for (id = 0; id < nslot; id++)
-                        if (kind[id] == sk && offv[id] == so)
-                            break;
-                    if (id == nslot) {
-                        if (nslot == cap) {
-                            int *nk = emalloc(2 * cap * sizeof *nk), *no = emalloc(2 * cap * sizeof *no);
-                            memcpy(nk, kind, cap * sizeof *nk);
-                            memcpy(no, offv, cap * sizeof *no);
-                            free(kind);
-                            free(offv);
-                            kind = nk;
-                            offv = no;
-                            cap *= 2;
+                if (a == XF_TOP && x == XF_TOP)
+                    continue;               /* not reached yet */
+                l = ln[i];
+                if (l && l[0] == '+')
+                    l += strspn(l, "+");    /* (iv): only reached when the rule is on */
+                if (l && l[0] == '\t') {
+                    op = pp_operand(l);
+                    sk = xf_slot(op, &so);
+                    id = XF_NONE;
+                    if (sk) {
+                        for (id = 0; id < nslot; id++)
+                            if (kind[id] == sk && offv[id] == so)
+                                break;
+                        if (id == nslot) {
+                            if (nslot == cap) {
+                                int *nk = emalloc(2 * cap * sizeof *nk), *no = emalloc(2 * cap * sizeof *no);
+                                memcpy(nk, kind, cap * sizeof *nk);
+                                memcpy(no, offv, cap * sizeof *no);
+                                free(kind);
+                                free(offv);
+                                kind = nk;
+                                offv = no;
+                                cap *= 2;
+                            }
+                            kind[nslot] = sk;
+                            offv[nslot] = so;
+                            nslot++;
                         }
-                        kind[nslot] = sk;
-                        offv[nslot] = so;
-                        nslot++;
                     }
-                }
 
-                /* 1. what the line does to the slots' values */
-                if (pp_is(l, "jsl") || pp_is(l, "jsr") || pp_is(l, "mvn") || pp_is(l, "mvp")
-                    || pp_is(l, "tcd") || pp_is(l, "pld")) {
-                    /* a call; a block move (it writes memory, the frame
-                     * included); the direct page moved (A6a R3: the A half
-                     * of this analysis now removes loads) */
-                    a = x = XF_NONE;
-                } else {
-                    w = pp_writes_mem(l) || pp_is(l, "stx") || pp_is(l, "sty");
-                    if (w && strcmp(op, "a") == 0)
-                        w = 0;          /* asl a, inc a...: the accumulator */
-                    if (w && sk) {
-                        /* a byte of a slot written: that slot and its neighbours */
-                        if (a >= 0 && kind[a] == sk && abs(offv[a] - so) <= 1)
-                            a = XF_NONE;
-                        if (x >= 0 && kind[x] == sk && abs(offv[x] - so) <= 1)
-                            x = XF_NONE;
-                    } else if (w && (strchr(op, '[') || strchr(op, '(') || op[0] == '$')) {
-                        /* through a pointer: any stack slot may be the target */
-                        if (a >= 0 && kind[a] == 's')
-                            a = XF_NONE;
-                        if (x >= 0 && kind[x] == 's')
-                            x = XF_NONE;
+                    /* 1. what the line does to the slots' values */
+                    if (pp_is(l, "jsl") || pp_is(l, "jsr") || pp_is(l, "mvn") || pp_is(l, "mvp")
+                        || pp_is(l, "tcd") || pp_is(l, "pld")) {
+                        /* a call; a block move (it writes memory, the frame
+                         * included); the direct page moved (A6a R3: the A half
+                         * of this analysis now removes loads) */
+                        a = x = XF_NONE;
+                    } else {
+                        w = pp_writes_mem(l) || pp_is(l, "stx") || pp_is(l, "sty");
+                        if (w && strcmp(op, "a") == 0)
+                            w = 0;          /* asl a, inc a...: the accumulator */
+                        if (w && sk) {
+                            /* a byte of a slot written: that slot and its neighbours */
+                            if (a >= 0 && kind[a] == sk && abs(offv[a] - so) <= 1)
+                                a = XF_NONE;
+                            if (x >= 0 && kind[x] == sk && abs(offv[x] - so) <= 1)
+                                x = XF_NONE;
+                        } else if (w && (strchr(op, '[') || strchr(op, '(') || op[0] == '$')) {
+                            /* through a pointer: any stack slot may be the target */
+                            if (a >= 0 && kind[a] == 's')
+                                a = XF_NONE;
+                            if (x >= 0 && kind[x] == 's')
+                                x = XF_NONE;
+                        }
+                        if (pp_moves_sp(l) || pp_is(l, "tas") || pp_is(l, "tcs") || pp_is(l, "txs")) {
+                            if (a >= 0 && kind[a] == 's')
+                                a = XF_NONE;
+                            if (x >= 0 && kind[x] == 's')
+                                x = XF_NONE;
+                        }
                     }
-                    if (pp_moves_sp(l) || pp_is(l, "tas") || pp_is(l, "tcs") || pp_is(l, "txs")) {
-                        if (a >= 0 && kind[a] == 's')
+
+                    /* 2. what it does to X */
+                    if (strcmp(l, "\ttax") == 0)
+                        x = a;
+                    else if (pp_is(l, "ldx") && sk)
+                        x = id;
+                    else if (pp_is(l, "rep") || pp_is(l, "sep")) {
+                        if (strstr(op, "$10") || strstr(op, "$30"))
+                            x = XF_NONE;
+                    } else
+                        for (k = 0; writes_x[k]; k++)
+                            if (pp_is(l, writes_x[k]))
+                                x = XF_NONE;
+
+                    /* 3. what it does to A */
+                    if (pp_is(l, "rep") || pp_is(l, "sep")) {
+                        if (!(keepw && xf_width_only(op)))
                             a = XF_NONE;
-                        if (x >= 0 && kind[x] == 's')
-                            x = XF_NONE;
-                    }
-                }
-
-                /* 2. what it does to X */
-                if (strcmp(l, "\ttax") == 0)
-                    x = a;
-                else if (pp_is(l, "ldx") && sk)
-                    x = id;
-                else if (pp_is(l, "rep") || pp_is(l, "sep")) {
-                    if (strstr(op, "$10") || strstr(op, "$30"))
-                        x = XF_NONE;
-                } else
-                    for (k = 0; writes_x[k]; k++)
-                        if (pp_is(l, writes_x[k]))
-                            x = XF_NONE;
-
-                /* 3. what it does to A */
-                if (pp_is(l, "rep") || pp_is(l, "sep"))
-                    a = XF_NONE;
-                else if (pp_is(l, "lda"))
-                    a = (sk && !a8v[i]) ? id : XF_NONE;
-                else if (pp_is(l, "sta") && sk && !a8v[i])
-                    a = id;             /* A was just stored there */
-                else if (strcmp(op, "a") == 0)
-                    a = XF_NONE;
-                else {
-                    for (k = 0; keeps_a[k]; k++)
-                        if (pp_is(l, keeps_a[k]))
-                            break;
-                    if (!keeps_a[k] && !(pp_is(l, "inc") || pp_is(l, "dec") || pp_is(l, "asl")
-                                         || pp_is(l, "lsr") || pp_is(l, "rol") || pp_is(l, "ror")))
+                    } else if (pp_is(l, "lda"))
+                        a = (sk && !a8v[i]) ? id
+                        : (keepw && a8v[i] && lota_fault("ii")) ? a : XF_NONE;
+                    else if (pp_is(l, "sta") && sk && !a8v[i])
+                        a = id;             /* A was just stored there */
+                    else if (strcmp(op, "a") == 0)
                         a = XF_NONE;
+                    else {
+                        for (k = 0; keeps_a[k]; k++)
+                            if (pp_is(l, keeps_a[k]))
+                                break;
+                        if (!keeps_a[k] && !(pp_is(l, "inc") || pp_is(l, "dec") || pp_is(l, "asl")
+                                             || pp_is(l, "lsr") || pp_is(l, "rol") || pp_is(l, "ror")))
+                            a = XF_NONE;
+                    }
+                }
+                /* the ways out */
+                if (fall[i] && i + 1 < nl) {
+                    int na = xf_meet(ia[i + 1], a), nx = xf_meet(ix[i + 1], x);
+                    if (na != ia[i + 1] || nx != ix[i + 1]) {
+                        ia[i + 1] = na;
+                        ix[i + 1] = nx;
+                        changed = 1;
+                    }
+                }
+                if (tgt[i] >= 0) {
+                    int na = xf_meet(ia[tgt[i]], a), nx = xf_meet(ix[tgt[i]], x);
+                    if (na != ia[tgt[i]] || nx != ix[tgt[i]]) {
+                        ia[tgt[i]] = na;
+                        ix[tgt[i]] = nx;
+                        changed = 1;
+                    }
                 }
             }
-            /* the ways out */
-            if (fall[i] && i + 1 < nl) {
-                int na = xf_meet(ina[i + 1], a), nx = xf_meet(inx[i + 1], x);
-                if (na != ina[i + 1] || nx != inx[i + 1]) {
-                    ina[i + 1] = na;
-                    inx[i + 1] = nx;
-                    changed = 1;
-                }
-            }
-            if (tgt[i] >= 0) {
-                int na = xf_meet(ina[tgt[i]], a), nx = xf_meet(inx[tgt[i]], x);
-                if (na != ina[tgt[i]] || nx != inx[tgt[i]]) {
-                    ina[tgt[i]] = na;
-                    inx[tgt[i]] = nx;
-                    changed = 1;
-                }
-            }
-        }
-    } while (changed);
+        } while (changed);
+    }
 
     /* A function that stages a far pointer in tcc__r9: peephole_r9_loop,
      * later, takes the staging out of a loop only when the loop's first
@@ -10827,14 +11032,20 @@ peephole_xflow(char **ln, int nl)
          * fill's loop body `lda S / sta.l buf,x / inx / inx / cpx / bcc`,
          * entered with A = S from the store before the test and from its
          * own back edge, loses its load. 16-bit A only. */
-        if (ln[i] && ln[i][0] == '\t' && pp_is(ln[i], "lda") && ina[i] >= 0 && !a8v[i]
-            && (sk = xf_slot(pp_operand(ln[i]), &so)) != 0
-            && kind[ina[i]] == sk && offv[ina[i]] == so
-            && !getenv("QBE_NO_PEEP_AFLOW") && pp_nz_dead_after(ln, nl, i)
-            && !(stages_r9 && i > 0 && pp_label_before(ln, i))) {
+        if (xf_lda_goes(ln, nl, i, ina, a8v, kind, offv, stages_r9, lota_on_iii())) {
             ln[i] = 0;
             removed++;
             continue;
+        }
+        if (ina2 && xf_lda_goes(ln, nl, i, ina2, a8v, kind, offv, stages_r9, 1)) {
+            /* QBE_LOTA_COUNT: taken by (ii) alone, (iii) alone, or both */
+            const char *nm = eq_swap_fn ? eq_swap_fn->name : "?";
+            if (xf_lda_goes(ln, nl, i, ina2, a8v, kind, offv, stages_r9, 0))
+                fprintf(stderr, "lotA ii %s\n", nm);
+            else if (xf_lda_goes(ln, nl, i, ina, a8v, kind, offv, stages_r9, 1))
+                fprintf(stderr, "lotA iii %s\n", nm);
+            else
+                fprintf(stderr, "lotA ii+iii %s\n", nm);
         }
         if (!ln[i] || ln[i][0] != '\t' || inx[i] < 0)
             continue;
@@ -10865,6 +11076,7 @@ leave:
     free(tgt);
     free(kind);
     free(offv);
+    free(ina2);
     return removed;
 }
 
@@ -12583,6 +12795,7 @@ emitfn_body(Fn *fn, FILE *staged)
 
         fused_cmp = 0;
         fused_nz32 = 0;
+        fused_bit = 0;
         detect_block_tail_call(b, fn);
         for (i = b->ins; i < &b->ins[b->nins]; i++) {
             xy_chunk_open(b, (int)(i - b->ins));
@@ -12615,6 +12828,44 @@ emitfn_body(Fn *fn, FILE *staged)
                     fused_nz32 = 1;
                     fused_cmp_r0 = i->arg[0];
                     continue;
+                }
+            }
+            /* Lot A (i): `and x, K` used only by this block's jnz. Only a
+             * 16-bit and (a 32-bit one tests two halves), a constant K
+             * (`bit` of memory writes N and V too), a block that is not
+             * a jump table's root, and a result nothing else reads: the
+             * use count leaves the jnz out, so 0 is "the jnz alone". */
+            if (i == &b->ins[b->nins] - 1
+                && b->jmp.type == Jjnz && i->op == Oand && i->cls == Kw
+                && rtype(i->to) == RTmp && i->to.val >= Tmp0
+                && req(i->to, b->jmp.arg)
+                && !(jt_role && jt_role[b->id] != -1)) {
+                int ka = -1, cidx = i->to.val - Tmp0;
+                if (rtype(i->arg[1]) == RCon && fn->con[i->arg[1].val].type == CBits)
+                    ka = 1;
+                else if (rtype(i->arg[0]) == RCon && fn->con[i->arg[0].val].type == CBits)
+                    ka = 0;
+                /* not for a value coloured X or Y: `txa / and` is part of
+                 * its colour's proof, and a refused colour costs more than
+                 * the reload this saves (sortbench's rank counter) */
+                /* and only for a value read again: keeping x in A pays
+                 * nothing otherwise, and costs the merge of two masks a
+                 * byte read's `and.w #$00FF / and.w #K` gets (and_and) */
+                if (ka >= 0 && rtype(i->arg[1 - ka]) == RTmp && i->arg[1 - ka].val >= Tmp0
+                    && !xy_of(i->arg[1 - ka])
+                    && i->arg[1 - ka].val - Tmp0 < MAX_ALIAS_TEMPS
+                    && temp_use_count[i->arg[1 - ka].val - Tmp0] >= 2
+                    && (fn->con[i->arg[ka].val].bits.i & 0xFFFF) != 0
+                    && cidx < MAX_ALIAS_TEMPS
+                    && (temp_use_count[cidx] == 0 || lota_fault("i"))) {
+                    if (lota_count())
+                        fprintf(stderr, "lotA i %s\n", fn->name);
+                    if (lota_on_i()) {
+                        fused_bit = 1;
+                        fused_bit_r = i->arg[1 - ka];
+                        fused_bit_k = (unsigned)(fn->con[i->arg[ka].val].bits.i & 0xFFFF);
+                        continue;
+                    }
                 }
             }
             /* Comparison+branch fusion: if the last instruction is a
