@@ -231,6 +231,13 @@ data(Dat *d)
 {
 	if (dbg)
 		return;
+	/* OpenSNES: no symbol the C uses may start with `_` (wla_name_guard,
+	 * emit.c): the datum's name and every address it holds, judged once
+	 * the whole unit is parsed. */
+	if (d->type == DStart)
+		wla_name_def(d->name, "object");
+	else if (d->type != DEnd && d->isref && d->u.ref.name)
+		wla_name_ref(d->u.ref.name);
 	/* OpenSNES function inlining: data items that reference a symbol
 	 * (e.g., `static void (*fp)(void) = foo;` -> `data $fp = { l $foo }`)
 	 * count as indirect references to that symbol. Used by the inline
@@ -341,6 +348,13 @@ func(Fn *fn)
 
 	if (dbg)
 		fprintf(stderr, "**** Function %s ****", fn->name);
+	/* OpenSNES: the function's name and every symbol it names, recorded
+	 * before an inliner can drop either and judged once the whole unit is
+	 * parsed (wla_name_guard, emit.c). */
+	wla_name_def(fn->name, "function");
+	for (int ci = 0; ci < fn->ncon; ci++)
+		if (fn->con[ci].type == CAddr)
+			wla_name_ref(str(fn->con[ci].sym.id));
 	if (debug['P']) {
 		fprintf(stderr, "\n> After parsing:\n");
 		printfn(fn, stderr);
@@ -551,6 +565,7 @@ main(int ac, char *av[])
 		}
 		parse(inf, f, dbgfile, data, func);
 		fclose(inf);
+		wla_name_refs_check();
 		/* Pass 1.b + 2 for this file, while its types are still alive
 		 * (parse() resets the type table per file; the collected
 		 * functions index into it). */

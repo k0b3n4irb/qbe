@@ -209,6 +209,133 @@ wla_label_guard(const char *name, const char *what, const char *fn)
 	    name, fn ? fn : "?", strrchr(name, '.'));
 }
 
+/* OpenSNES: WLA-DX makes a label that starts with `_` local to the section
+ * that defines it (wla-dx phase_3.c and wlalink write.c: such a label never
+ * enters the global map; doc/asmsyntax.rst "Labels"), and every C function
+ * and object has a section of its own: nothing else can reach it. A
+ * reference to `_t.main` that finds no label is then retried by wlalink
+ * as `main` (write.c, FIX_REFERENCES: "try removing the namespace"), so a
+ * static `_t` of main.c read the function main without a word; elsewhere the
+ * link fails, and an external `_sizeof_x` binds to the size of `x`. So no
+ * symbol the C uses may start with `_` (C reserves
+ * those names at file scope for the implementation; the runtime's `__mul16`
+ * and the like are written by the back end, never through the IR). A
+ * label the compiler makes for an unnamed object (`.L<stem>_string.N`)
+ * starts with `_` when the source file's name does. QBE_LABEL_FAULT=noguard
+ * skips this guard too. */
+static int wla_target(void);
+
+void
+wla_name_guard(const char *name, const char *what)
+{
+	static int off = -1;
+	const char *tu, *lab;
+	size_t n, tn;
+	int stat;
+
+	if (off < 0) {
+		char *e = getenv("QBE_LABEL_FAULT");
+		off = e && strcmp(e, "noguard") == 0;
+	}
+	lab = name;
+	if (lab[0] == '.' && lab[1] == 'L')
+		lab += 2;
+	if (off || lab[0] != '_' || !wla_target())
+		return;
+	tu = getenv("CC65816_TU");
+	if (lab != name)
+		err("the label `%s` of an unnamed object (a string literal, a "
+		    "block-scope static or a compound literal) starts with `_`, "
+		    "and the assembler keeps a label that starts with `_` inside "
+		    "its own section; it does because the name of the source file "
+		    "does (or a character a label cannot hold, turned into `_`): "
+		    "rename the file", lab);
+	n = strlen(lab);
+	tn = tu ? strlen(tu) : 0;
+	stat = tn && n > tn + 1 && lab[n-tn-1] == '.'
+	       && strcmp(lab + n - tn, tu) == 0;
+	if (stat)
+		n -= tn + 1;
+	err("%s%s `%.*s` starts with `_`, and the assembler keeps a "
+	    "label that starts with `_` inside its own section: %s; rename "
+	    "it (C reserves names starting with `_` at file scope for the "
+	    "implementation)",
+	    stat ? "static " : "", what, (int)n, lab,
+	    strcmp(what, "name") == 0
+	    ? "no definition in another section can be reached through it (the "
+	      "link fails, or binds it to another symbol without a word)"
+	    : "no other function could reach it (it would read another "
+	      "address without a word, or fail the link)");
+}
+
+/* The guard judges a name the unit USES: a function or an object of this
+ * unit that nothing names is harmless (nothing tries to reach its label;
+ * the library's `__opensnes_force_emit_*` anchors are such objects), and a
+ * definition read from another unit is refused in that unit. So the names
+ * a function or an object holds are kept, with the `_` definitions of the
+ * unit, until the whole unit is parsed (a global's storage is emitted after
+ * the functions that read it); a used name the unit defines is refused as
+ * that definition. Only names that start with `_` are kept. */
+typedef struct { char *name; const char *what; } NameUse;
+static NameUse *name_defs, *name_refs;
+static int name_defs_n, name_defs_cap, name_refs_n, name_refs_cap;
+
+static int
+name_kept(const char *name)
+{
+	if (name[0] == '.' && name[1] == 'L')
+		name += 2;
+	return name[0] == '_';
+}
+
+static void
+name_push(NameUse **v, int *n, int *cap, const char *name, const char *what)
+{
+	if (*n == *cap) {
+		*cap = *cap ? 2 * *cap : 8;
+		*v = realloc(*v, *cap * sizeof **v);
+		if (!*v)
+			die("out of memory");
+	}
+	(*v)[*n].name = emalloc(strlen(name) + 1);
+	strcpy((*v)[*n].name, name);
+	(*v)[(*n)++].what = what;
+}
+
+void
+wla_name_def(const char *name, const char *what)
+{
+	if (name_kept(name))
+		name_push(&name_defs, &name_defs_n, &name_defs_cap, name, what);
+}
+
+void
+wla_name_ref(const char *name)
+{
+	if (name_kept(name))
+		name_push(&name_refs, &name_refs_n, &name_refs_cap, name, "name");
+}
+
+void
+wla_name_refs_check(void)
+{
+	int i, j;
+
+	for (i = 0; i < name_refs_n; i++) {
+		const char *what = "name";
+
+		for (j = 0; j < name_defs_n; j++)
+			if (strcmp(name_defs[j].name, name_refs[i].name) == 0)
+				what = name_defs[j].what;
+		wla_name_guard(name_refs[i].name, what);
+	}
+	for (i = 0; i < name_refs_n; i++)
+		free(name_refs[i].name);
+	for (i = 0; i < name_defs_n; i++)
+		free(name_defs[i].name);
+	name_refs_n = name_defs_n = 0;
+}
+
 static void
 wla_emitlnk(char *n, Lnk *l, int s, FILE *f)
 {
