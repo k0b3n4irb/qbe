@@ -4654,7 +4654,22 @@ emitload_adj(Ref r, Fn *fn, int sp_adjust)
         break;
     case RCon:
         c = &fn->con[r.val];
-        if (c->type == CBits) {
+        if (amode_8bit && !getenv("QBE_WIDTH_FAULT")) {
+            /* An immediate's size is the accumulator's: `lda.w #` with an
+             * 8-bit A is two bytes the CPU reads as `lda #lo`, then the
+             * high byte run as an opcode. The one caller with an 8-bit A
+             * is a byte store after another (Ostoreb leaves A narrow), and
+             * it stores the low byte: load that, as an 8-bit immediate.
+             * QBE_WIDTH_FAULT=1 skips this (width_guard must stop it). */
+            if (c->type == CBits)
+                fprintf(outf, "\tlda #%d\n", (int)(c->bits.i & 0xFF));
+            else if (c->type == CAddr) {
+                fprintf(outf, "\tlda.b #<(%s", stripsym(str(c->sym.id)));
+                if (c->bits.i)
+                    fprintf(outf, "+%d", (int)c->bits.i);
+                fprintf(outf, ")\n");
+            }
+        } else if (c->type == CBits) {
             fprintf(outf, "\tlda.w #%d\n", (int)(c->bits.i & 0xFFFF));
         } else if (c->type == CAddr) {
             fprintf(outf, "\tlda.w #%s", stripsym(str(c->sym.id)));
@@ -6922,7 +6937,9 @@ emitins(Ins *i, Fn *fn)
             emit_sep20();
             fprintf(outf, "\tlda #%d\n", val);  /* 8-bit immediate (2 bytes) */
         } else {
-            /* Variable value: load in 16-bit mode, then switch */
+            /* Variable value: loaded in the current width (8 bits after
+             * another byte store: the store reads the low byte only, and
+             * emitload sizes an immediate to the accumulator), then 8-bit */
             emitload(r0, fn);
             emit_sep20();
         }
@@ -12393,6 +12410,113 @@ slotdead_sweep(char **ln, int nl)
     return nl;
 }
 
+/* An immediate is encoded at the width the CPU runs it (2026-12-08).
+ * `lda #` is two bytes with an 8-bit accumulator and three with a 16-bit
+ * one; WLA-DX sizes an immediate from its suffix, else from `.ACCU` /
+ * `.INDEX` and the `sep` / `rep` it reads in line order. If encoding and
+ * flag differ the CPU runs an operand byte as an opcode: `lda.w #sym`
+ * after a byte store's `sep #$20` did, silently, from 2026-02-08 to this
+ * guard. Read on the final text of every function, after every text pass:
+ *   - the CPU's widths follow `sep` / `rep` and `php` / `plp`, the
+ *     assembler's the same without `plp` (it does not follow it);
+ *   - an `lda adc sbc cmp and ora eor bit` immediate (X: `ldx ldy cpx cpy`)
+ *     is encoded at its suffix's width (`.b`, `.w`), else the assembler's,
+ *     and must equal the CPU's;
+ *   - a block label is reached with A and X at 16 bits, and so is every
+ *     branch or jump to one: the emitter writes `rep #$20` before both,
+ *     which is what makes the line order the CPU's order at a label (a `+`
+ *     or `-` label stays inside its straight line and is read through).
+ * A difference is an internal compiler error, not a ROM that runs an
+ * operand. devtools/check_accu_width.py reads the same over the corpus's
+ * `.c.asm`, with the widths joined at every label. QBE_WIDTH_FAULT=1 makes
+ * emitload write the old `lda.w #` with an 8-bit accumulator (the provoked
+ * fault: the build must stop here). */
+static void
+width_guard(char **ln, int nl)
+{
+    static const char *aops[] = { "lda", "adc", "sbc", "cmp", "and", "ora", "eor", "bit", 0 };
+    static const char *xops[] = { "ldx", "ldy", "cpx", "cpy", 0 };
+    static const char *br[] = { "bcc", "bcs", "beq", "bne", "bmi", "bpl", "bvc", "bvs",
+        "bra", "brl", "jmp", "jml", 0 };
+    int cpu[2] = { 16, 16 }, wla[2] = { 16, 16 }, stk[16][2], sp = 0, i, q, k;
+    const char *fname = eq_swap_fn ? eq_swap_fn->name : "?";
+
+    for (i = 0; i < nl; i++) {
+        const char *l = ln[i], *op;
+        char sfx = 0;
+        unsigned bits;
+
+        if (!l)
+            continue;
+        if (strncmp(l, ".ACCU ", 6) == 0) {
+            cpu[0] = wla[0] = atoi(l + 6);
+            continue;
+        }
+        if (strncmp(l, ".INDEX ", 7) == 0) {
+            cpu[1] = wla[1] = atoi(l + 7);
+            continue;
+        }
+        if (l[0] == '@' && l[strlen(l) - 1] == ':') {
+            if (cpu[0] != 16 || cpu[1] != 16)
+                err("internal compiler error: block label %s is reached with an "
+                    "%d-bit accumulator and %d-bit index in %s (compiler/qbe/w65816/"
+                    "emit.c, width_guard)", l, cpu[0], cpu[1], fname);
+            continue;
+        }
+        l += strspn(l, l[0] == '-' ? "-" : "+");
+        if (l[0] != '\t' || strlen(l) < 4)
+            continue;
+        op = l + 4;
+        if (op[0] == '.' && op[1]) {
+            sfx = op[1];
+            op += 2;
+        }
+        op += strspn(op, " \t");
+        if (strncmp(l, "\tsep", 4) == 0 || strncmp(l, "\trep", 4) == 0) {
+            bits = op[0] == '#' && op[1] == '$' ? (unsigned)strtoul(op + 2, 0, 16) : 0x30;
+            for (k = 0; k < 2; k++)
+                if (bits & (k ? 0x10 : 0x20))
+                    cpu[k] = wla[k] = l[1] == 's' ? 8 : 16;
+            continue;
+        }
+        if (strncmp(l, "\tphp", 4) == 0) {
+            if (sp < 16) {
+                stk[sp][0] = cpu[0];
+                stk[sp][1] = cpu[1];
+            }
+            sp++;
+            continue;
+        }
+        if (strncmp(l, "\tplp", 4) == 0) {
+            if (sp > 0 && --sp < 16) {
+                cpu[0] = stk[sp][0];
+                cpu[1] = stk[sp][1];
+            } else
+                cpu[0] = cpu[1] = 0;        /* unknown: any immediate refuses */
+            continue;
+        }
+        for (q = 0; br[q]; q++)
+            if (strncmp(l + 1, br[q], 3) == 0 && op[0] == '@'
+                && (cpu[0] != 16 || cpu[1] != 16))
+                err("internal compiler error: `%s` leaves for a block label with an "
+                    "%d-bit accumulator in %s (compiler/qbe/w65816/emit.c, width_guard)",
+                    l + 1, cpu[0], fname);
+        if (op[0] != '#')
+            continue;
+        for (k = 0; k < 2; k++)
+            for (q = 0; (k ? xops : aops)[q]; q++)
+                if (strncmp(l + 1, (k ? xops : aops)[q], 3) == 0) {
+                    int enc = sfx == 'b' ? 8 : sfx == 'w' ? 16 : sfx ? 0 : wla[k];
+                    if (enc != cpu[k])
+                        err("internal compiler error: `%s` is encoded %d-bit where the "
+                            "%s is %d bits wide, in %s: the CPU would run an operand "
+                            "byte as an instruction (compiler/qbe/w65816/emit.c, "
+                            "width_guard)", l + 1, enc, k ? "index" : "accumulator",
+                            cpu[k], fname);
+                }
+    }
+}
+
 static void
 relax_branches(FILE *in, FILE *out)
 {
@@ -12543,6 +12667,8 @@ relax_branches(FILE *in, FILE *out)
     /* L2: each table's group becomes its jump before any distance is
      * bounded (the table itself is printed before .ENDS, below) */
     jt_rewrite(ln, nl);
+    if (out)
+        width_guard(ln, nl);
     for (i = 0; i < nl; i++) {
         if (!ln[i])
             continue;
