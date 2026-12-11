@@ -9160,7 +9160,29 @@ emitjmp(Blk *b, Fn *fn)
  * old pass (one sweep, both limits 124) for a measurement;
  * QBE_SHORT_FAULT=1 is the provoked fault (forward limit 128: a branch at
  * 128 bytes is shortened and the assembler must refuse it);
- * QBE_DBG_SHORT=1 prints the sweeps of each function. */
+ * QBE_DBG_SHORT=1 prints the sweeps of each function;
+ * QBE_NO_BRA=1 keeps every `jmp @label` (the rule below, for an A/B).
+ *
+ * A jump within reach is a `bra` (2026-12-11). The back end writes every
+ * local jump as `jmp @label` (3 bytes); the same sweeps turn one into
+ * `bra @label` (2 bytes, 3 cycles like the jmp in native mode) when the
+ * label is defined once in the function's text and within the same exact
+ * reach: forward, the bound of the lines strictly between the jump and
+ * the label is at most 127; backward, the bound from the label to the
+ * jump plus the bra's own two bytes is at most 128. The line is replaced
+ * in ln[], so later bounds count 2. Only `\tjmp @name` is taken: not
+ * `jmp (...)`, not `jml`, not a jump to a symbol. The middle of a triple
+ * may become a `bra` too (a triple whose `+` is shared), and the triple
+ * rule also takes `bxx + / bra @T / +`: the forward bound of that `bra` is
+ * the triple's, its backward bound two bytes stricter, so a `bra` never
+ * takes the place of a triple that could have been shortened. Measured
+ * on the examples and the library (192 `.c.asm`, QBE_NO_BRA=1 against the
+ * rule): 1809 `jmp @` before, 606 after (1203 `bra`); 451 long triples
+ * before, 443 after (the bytes a `bra` saves bring 8 triples into reach);
+ * the C functions of all example ROMs 202593 bytes before, 201238 after
+ * (-1355, the sum of their `_sizeof_`); at most 3 sweeps either way (25
+ * functions take a third sweep, 14 before). A `bra` at 128 bytes forward
+ * (QBE_SHORT_FAULT=1) is refused by the assembler ("Too large distance"). */
 #define SHORT_REACH_FWD 127     /* bytes: the displacement, from the branch's end */
 #define SHORT_REACH_BACK 128    /* bytes: minus the displacement */
 #define SHORT_REACH_OLD 124     /* QBE_SHORT_ONE_PASS: the old margin */
@@ -12752,13 +12774,52 @@ width_guard(char **ln, int nl)
     }
 }
 
+/* A jump within reach is a `bra` (2026-12-11): line i is `\tjmp @T`; when
+ * @T is defined once in the function's text and a relative branch from
+ * line i reaches it (the same exact bounds as the triple, see above), the
+ * line becomes `\tbra @T` IN ln[], so every later bound counts its two
+ * bytes. Returns 1 when it did. */
+static int
+jump_to_bra(char **ln, int nl, int i, int reach_fwd, int reach_back)
+{
+    const char *target = ln[i] + 5;         /* "@name" */
+    size_t tl = strlen(target);
+    int k, t = -1, dist;
+    char *bra;
+
+    if (tl < 2 || target[strspn(target, "@._abcdefghijklmnopqrstuvwxyz"
+                                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")] != 0)
+        return 0;                           /* not a plain local label */
+    for (k = 0; k < nl; k++)
+        if (ln[k] && strncmp(ln[k], target, tl) == 0 && strcmp(ln[k] + tl, ":") == 0) {
+            if (t >= 0)
+                return 0;                   /* defined twice: which one is unsure */
+            t = k;
+        }
+    if (t < 0)
+        return 0;                           /* not in this function's text */
+    if (t > i) {
+        dist = lines_between(ln, i, t);
+        if (dist < 0 || dist > reach_fwd)
+            return 0;
+    } else {
+        dist = lines_between(ln, t, i);
+        if (dist < 0 || dist + 2 > reach_back)
+            return 0;
+    }
+    bra = emalloc(tl + 7);
+    sprintf(bra, "\tbra %s", target);
+    ln[i] = bra;
+    return 1;
+}
+
 static void
 relax_branches(FILE *in, FILE *out)
 {
     long size;
     char *buf, *p, **ln;
     int nl = 0, cap = 0, i, k, t, dist, shared;
-    int one_pass, reach_fwd, reach_back, sweeps, changed, ok;
+    int one_pass, reach_fwd, reach_back, sweeps, changed, ok, use_bra;
     const char *inv, *target;
     size_t tl;
 
@@ -12909,6 +12970,7 @@ relax_branches(FILE *in, FILE *out)
     reach_fwd = one_pass ? SHORT_REACH_OLD
                 : getenv("QBE_SHORT_FAULT") ? SHORT_REACH_FWD + 1 : SHORT_REACH_FWD;
     reach_back = one_pass ? SHORT_REACH_OLD : SHORT_REACH_BACK;
+    use_bra = getenv("QBE_NO_BRA") == 0;
     sweeps = 0;
     do {
         changed = 0;
@@ -12916,8 +12978,17 @@ relax_branches(FILE *in, FILE *out)
         for (i = 0; i < nl; i++) {
             if (!ln[i])
                 continue;
+            if (use_bra && strncmp(ln[i], "\tjmp @", 6) == 0
+                && jump_to_bra(ln, nl, i, reach_fwd, reach_back)) {
+                changed = 1;
+                continue;
+            }
             inv = (i + 2 < nl && ln[i + 1] && ln[i + 2]) ? inverted_branch(ln[i]) : 0;
-            if (!inv || strncmp(ln[i + 1], "\tjmp @", 6) != 0 || strcmp(ln[i + 2], "+") != 0)
+            /* the middle may already be a `bra` (a jump within reach, below):
+             * the triple is the same, and its inverted branch reaches as far */
+            if (!inv || (strncmp(ln[i + 1], "\tjmp @", 6) != 0
+                         && strncmp(ln[i + 1], "\tbra @", 6) != 0)
+                || strcmp(ln[i + 2], "+") != 0)
                 continue;
             target = ln[i + 1] + 5;         /* "@name" */
             tl = strlen(target);
