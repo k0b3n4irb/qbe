@@ -12911,9 +12911,9 @@ jump_to_next(char **ln, int nl, int i)
  * named `@` label that no other line of the function's text names (nor the
  * jump tables' text), and a `+`/`-` label, a `.ACCU`/`.INDEX` (the
  * assembler's width), any other label refuse. The operand must be an
- * immediate, a stack slot (`N,s`) or a named symbol, possibly `,x`/`,y`:
- * a numeric address may be an I/O register, whose second read is a read of
- * its own, and an indirect operand is refused too. Measured on the
+ * immediate or a stack slot (`N,s`): memory the program reads again may
+ * have changed (a `volatile` global, an I/O register, written by an
+ * interrupt between the two reads), and the text does not say which. Measured on the
  * examples and the library (192 `.c.asm`, cproc already testing a switch
  * leaf for equality alone): 34 compares dropped, the second compare of a
  * switch's inner node (`cmp #k / beq @case / @switch_ne: cmp #k / bcc`)
@@ -12973,12 +12973,11 @@ cmp_repeat_operand_ok(const char *p)
             op++;
         return strcmp(op, ",s") == 0;
     }
-    if (!((*op >= 'a' && *op <= 'z') || (*op >= 'A' && *op <= 'Z') || *op == '_'))
-        return 0;                           /* `$addr`, `[..]`, `(..)`, `@..` */
-    while ((*op >= 'a' && *op <= 'z') || (*op >= 'A' && *op <= 'Z') || (*op >= '0' && *op <= '9')
-           || *op == '_' || *op == '.' || *op == '+')
-        op++;
-    return *op == 0 || strcmp(op, ",x") == 0 || strcmp(op, ",y") == 0;
+    /* A named symbol is refused too (session review, 2026-12-11): the C
+     * may read a `volatile` global twice (`if (x == g) ... else if (x <
+     * g)`), and an interrupt may change it between the reads; the text
+     * does not say which symbol is volatile. Check cmp_repeat_sym. */
+    return 0;
 }
 
 static int
