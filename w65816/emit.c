@@ -9135,17 +9135,35 @@ emitjmp(Blk *b, Fn *fn)
  *
  * "Near" is decided on an upper bound, never on a guess: line_bytes()
  * gives the most each instruction between the branch and the label can
- * assemble to, and the sum must stay within SHORT_REACH. A line this pass
- * does not understand (a directive other than .ACCU / .INDEX) stops the
- * count. Turning a triple into a branch only shortens the code, so a
- * bound taken on the long form holds afterwards. If the bound were ever
- * wrong the assembler refuses the branch ("too large distance"): it cannot
- * miscompile.
+ * assemble to. A line this pass does not understand (a directive other
+ * than .ACCU / .INDEX) stops the count. The limits are exact, no margin:
+ * forward, the bound is the bytes from the end of the 2-byte short branch
+ * to the label, which is the displacement itself (at most 127); backward,
+ * the bound of the lines from the label to the branch plus its own two
+ * bytes is the opposite of the displacement (at most 128). A bound can
+ * only overestimate, so a branch judged near is near. If the bound were
+ * ever wrong the assembler refuses the branch ("too large distance"): it
+ * cannot miscompile.
+ *
+ * The decision is repeated over the whole function until a sweep shortens
+ * nothing, then the text is printed (2026-12-11). Turning a triple into a
+ * branch only shortens the code, so a decision taken holds afterwards; a
+ * forward bound taken while a triple further on was still five bytes may
+ * fit once that triple is two, and the next sweep sees it. Measured on
+ * the examples and the library: 493 triples long before, 451 after (37
+ * by the sweeps, 5 by the exact limits).
  *
  * The `+` of the triple must belong to it alone: an earlier `bxx +` not
- * yet closed by a `+` line would lose its target.
- * QBE_NO_SHORT_BRANCH=1 turns the pass off. */
-#define SHORT_REACH 124     /* bytes, forward or back: 127 / 128 less a margin */
+ * yet closed by a `+` line would lose its target (asked again of the
+ * current text at each sweep).
+ * QBE_NO_SHORT_BRANCH=1 turns the pass off; QBE_SHORT_ONE_PASS=1 is the
+ * old pass (one sweep, both limits 124) for a measurement;
+ * QBE_SHORT_FAULT=1 is the provoked fault (forward limit 128: a branch at
+ * 128 bytes is shortened and the assembler must refuse it);
+ * QBE_DBG_SHORT=1 prints the sweeps of each function. */
+#define SHORT_REACH_FWD 127     /* bytes: the displacement, from the branch's end */
+#define SHORT_REACH_BACK 128    /* bytes: minus the displacement */
+#define SHORT_REACH_OLD 124     /* QBE_SHORT_ONE_PASS: the old margin */
 
 static const char *
 inverted_branch(const char *line)
@@ -12740,6 +12758,7 @@ relax_branches(FILE *in, FILE *out)
     long size;
     char *buf, *p, **ln;
     int nl = 0, cap = 0, i, k, t, dist, shared;
+    int one_pass, reach_fwd, reach_back, sweeps, changed, ok;
     const char *inv, *target;
     size_t tl;
 
@@ -12886,13 +12905,20 @@ relax_branches(FILE *in, FILE *out)
     jt_rewrite(ln, nl);
     if (out)
         width_guard(ln, nl);
-    for (i = 0; i < nl; i++) {
-        if (!ln[i])
-            continue;
-        if (jt_tail_len && strcmp(ln[i], ".ENDS") == 0)
-            fputs(jt_tail, out);
-        inv = (i + 2 < nl && ln[i + 1] && ln[i + 2]) ? inverted_branch(ln[i]) : 0;
-        if (inv && strncmp(ln[i + 1], "\tjmp @", 6) == 0 && strcmp(ln[i + 2], "+") == 0) {
+    one_pass = getenv("QBE_SHORT_ONE_PASS") != 0;
+    reach_fwd = one_pass ? SHORT_REACH_OLD
+                : getenv("QBE_SHORT_FAULT") ? SHORT_REACH_FWD + 1 : SHORT_REACH_FWD;
+    reach_back = one_pass ? SHORT_REACH_OLD : SHORT_REACH_BACK;
+    sweeps = 0;
+    do {
+        changed = 0;
+        sweeps++;
+        for (i = 0; i < nl; i++) {
+            if (!ln[i])
+                continue;
+            inv = (i + 2 < nl && ln[i + 1] && ln[i + 2]) ? inverted_branch(ln[i]) : 0;
+            if (!inv || strncmp(ln[i + 1], "\tjmp @", 6) != 0 || strcmp(ln[i + 2], "+") != 0)
+                continue;
             target = ln[i + 1] + 5;         /* "@name" */
             tl = strlen(target);
             /* is this `+` wanted by an earlier branch as well? */
@@ -12918,12 +12944,15 @@ relax_branches(FILE *in, FILE *out)
                         t = k;
                         break;
                     }
-            dist = -1;
-            if (t > i)
+            ok = 0;
+            if (t > i) {
                 dist = lines_between(ln, i + 2, t);
-            else if (t >= 0)
-                dist = lines_between(ln, t, i) < 0 ? -1 : lines_between(ln, t, i) + 2;
-            if (dist >= 0 && dist <= SHORT_REACH) {
+                ok = dist >= 0 && dist <= reach_fwd;
+            } else if (t >= 0) {
+                dist = lines_between(ln, t, i);
+                ok = dist >= 0 && dist + 2 <= reach_back;
+            }
+            if (ok) {
                 /* The short branch takes the triple's place IN ln[]: a later
                  * backward bound must count its two bytes. The first version
                  * printed it and dropped the three lines, so each branch
@@ -12935,8 +12964,17 @@ relax_branches(FILE *in, FILE *out)
                 sprintf(shortened, "\t%s %s", inv, target);
                 ln[i] = shortened;
                 ln[i + 1] = ln[i + 2] = 0;
+                changed = 1;
             }
         }
+    } while (changed && !one_pass);
+    if (getenv("QBE_DBG_SHORT"))
+        fprintf(stderr, "short-branch sweeps %d\n", sweeps);
+    for (i = 0; i < nl; i++) {
+        if (!ln[i])
+            continue;
+        if (jt_tail_len && strcmp(ln[i], ".ENDS") == 0)
+            fputs(jt_tail, out);
         fprintf(out, "%s\n", ln[i]);
     }
     xy_text_base = 0;
