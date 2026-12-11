@@ -8652,17 +8652,50 @@ jt_rewrite(char **ln, int nl)
 static Blk *rot_next;
 static int rot_on;
 
+/* A load the copy may emit again before the compare (2026-12-11): the
+ * bound of `i < n` with n a global is `%b =w loadsw $n` then the compare,
+ * two instructions. Re-reading n at the bottom is the C semantics of
+ * evaluating the condition each turn: one read per evaluation, as before.
+ * Only a 16-bit load straight off a symbol (no index, no pointer), neither
+ * volatile nor far (`volat` 0), whose result the compare alone reads and
+ * that is not coloured X or Y (the colour's proof keys the text of an
+ * instruction to its place in its own block). QBE_NO_ROTATE_LOAD=1 keeps
+ * the one-compare rule alone. */
 static int
-rotatable(Blk *t)
+rot_load_ok(Ins *i, Ins *cmp, Fn *fn)
+{
+    int idx;
+
+    if (!isload(i->op) || i->cls != Kw || i->volat != 0)
+        return 0;
+    if (rtype(i->arg[0]) != RCon || fn->con[i->arg[0].val].type != CAddr)
+        return 0;
+    if (rtype(i->to) != RTmp || i->to.val < Tmp0 || xy_of(i->to))
+        return 0;
+    idx = i->to.val - Tmp0;
+    if (idx >= MAX_ALIAS_TEMPS || temp_use_count[idx] != 1)
+        return 0;
+    return req(cmp->arg[0], i->to) || req(cmp->arg[1], i->to);
+}
+
+static int
+rotatable(Blk *t, Fn *fn)
 {
     Ins *i;
-    int cidx;
+    int cidx, k;
 
-    if (t->jmp.type != Jjnz || t->nins != 1)
+    if (t->jmp.type != Jjnz || t->nins < 1)
         return 0;
     if (jt_role && jt_role[t->id] != -1)
         return 0;               /* a table's root: its branch is the dispatch */
-    i = t->ins;
+    i = &t->ins[t->nins - 1];
+    if (t->nins > 1) {
+        if (t->nins > 3 || getenv("QBE_NO_ROTATE_LOAD"))
+            return 0;
+        for (k = 0; k < (int)t->nins - 1; k++)
+            if (!rot_load_ok(&t->ins[k], i, fn))
+                return 0;
+    }
     if (!is_cmp_op(i->op)
         || (is_kl_cmp(i->op) && i->op != Oceql && i->op != Ocnel)
         || rtype(i->to) != RTmp || i->to.val < Tmp0
@@ -8717,16 +8750,27 @@ emitjmp(Blk *b, Fn *fn)
         emitphimoves(b, b->s1, fn);
         if (b->s1 != b->link) {
             Blk *t = b->s1;
-            if (!rot_on && rotatable(t)) {
+            if (!rot_on && rotatable(t, fn)) {
+                Ins *ti;
+
                 emit_rep20();
                 /* the copy is read as at T's entry: the phi moves just
                  * emitted are T's inputs, and one that found its value
                  * already in place wrote nothing the ownership check saw */
                 slot_owner_reset();
+                /* the loads before the compare (rot_load_ok), emitted as
+                 * the block loop emits them */
+                for (ti = t->ins; ti < &t->ins[t->nins - 1]; ti++) {
+                    if (!x_keeps(ti))
+                        x_invalidate();
+                    emitins(ti, fn);
+                }
+                emit_rep20();
+                ti = &t->ins[t->nins - 1];
                 fused_cmp = 1;
-                fused_cmp_op = t->ins->op;
-                fused_cmp_r0 = t->ins->arg[0];
-                fused_cmp_r1 = t->ins->arg[1];
+                fused_cmp_op = ti->op;
+                fused_cmp_r0 = ti->arg[0];
+                fused_cmp_r1 = ti->arg[1];
                 rot_next = b->link;
                 rot_on = 1;
                 emitjmp(t, fn);
