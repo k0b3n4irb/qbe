@@ -13033,6 +13033,138 @@ cmp_repeat(char **ln, int nl, int i)
     return 1;
 }
 
+/* A jump to a bare return is the return (2026-12-11). Line i is `\tjmp @L`
+ * or `\tbra @L` (an unconditional jump: not the middle of a `bxx + / jmp
+ * @L / +` triple, which is conditional), @L is defined once in the
+ * function's text, and the block it opens is `rtl` alone, or `txa` / `tya`
+ * then `rtl`, with only comments and empty lines among them (labels before
+ * the first instruction, any other label refuses). A jump changes no
+ * register, no flag, no memory and not the stack pointer, so running the
+ * block's lines in its place is the same program: line i becomes them
+ * (`rtl` 1 byte and 6 cycles, against jmp 3 + rtl; `txa / rtl` 2 bytes).
+ * A function with a frame restores it before its `rtl`: such a block is
+ * not `rtl` alone, and a block that is was reached with the stack as the
+ * jump left it either way. Not taken when @L is reached from line i
+ * through lines that emit no byte (jump_to_next drops that jump). The
+ * function's text is one function (one section, `.ENDS` included), so the
+ * copy never crosses into another. A jump to a block that is itself such a
+ * jump, made a copy, is taken at the next round (at most 8). It runs after
+ * jt_rewrite and width_guard, before the sweeps: the guard has read every
+ * jump to a block label with A and X at 16 bits, as at the label itself, so
+ * the copy runs at the widths the block ran at (`txa`, `tya` and `rtl`
+ * carry no immediate and change no width); a copy never makes the text
+ * longer, and no reach is decided yet.
+ * A block left with no way in by the copies stays, labels and lines: not
+ * removed, because no such block was met on the examples, the library or
+ * 40 000 difftest-stmt programs (a join is laid out after one of its
+ * predecessors), so nothing would prove the removal (hypothesis: it can
+ * occur; it costs bytes, never correctness).
+ * `lda #k / rtl` is not taken: 4 bytes in place of a 2- or 3-byte jump,
+ * a gain only if the block then goes, and measured on the examples and the
+ * library (192 `.c.asm`), each such block reached by a single jump is also
+ * reached by the fall-through. QBE_NO_TAIL_RTL=1 keeps the jumps. Returns
+ * the number of jumps it replaced. */
+static int
+tail_rtl_body(char **ln, int nl, int t, int *body, int *nbody)
+{
+    int k, n = 0;
+
+    for (k = t + 1; k < nl; k++) {
+        const char *q = ln[k];
+        if (!q || *q == 0 || *q == ';')
+            continue;
+        if (q[0] == '\t') {
+            const char *s = q + strspn(q, "\t ");
+            if (*s == 0 || *s == ';')
+                continue;
+            if (strcmp(q, "\trtl") == 0
+                || (n == 0 && (strcmp(q, "\ttxa\n\trtl") == 0
+                               || strcmp(q, "\ttya\n\trtl") == 0))) {
+                body[n++] = k;              /* (a copy written by this pass) */
+                break;
+            }
+            if (n == 0 && (strcmp(q, "\ttxa") == 0 || strcmp(q, "\ttya") == 0)) {
+                body[n++] = k;
+                continue;
+            }
+            return 0;
+        }
+        if (n == 0 && q[0] == '@' && zero_byte_line(q))
+            continue;                       /* another label of the group */
+        return 0;
+    }
+    if (k >= nl)
+        return 0;
+    *nbody = n;
+    return 1;
+}
+
+static int
+tail_rtl_label(char **ln, int nl, const char *target, size_t tl)
+{
+    int k, t = -1;
+
+    if (tl < 2 || target[0] != '@'
+        || target[strspn(target, "@._abcdefghijklmnopqrstuvwxyz"
+                         "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")] != 0)
+        return -1;
+    for (k = 0; k < nl; k++)
+        if (ln[k] && strncmp(ln[k], target, tl) == 0 && strcmp(ln[k] + tl, ":") == 0) {
+            if (t >= 0)
+                return -1;                  /* defined twice */
+            t = k;
+        }
+    return t;
+}
+
+static int
+tail_rtl(char **ln, int nl)
+{
+    int i, k, t, done = 0, body[2], nbody, round, changed;
+
+    /* a jump to a jump to a return becomes the return at the next round */
+    for (round = 0, changed = 1; changed && round < 8; round++) {
+        changed = 0;
+        for (i = 0; i < nl; i++) {
+            const char *target, *prev;
+            char *copy;
+            size_t tl;
+
+            if (!ln[i] || (strncmp(ln[i], "\tjmp @", 6) != 0
+                           && strncmp(ln[i], "\tbra @", 6) != 0))
+                continue;
+            for (k = i - 1; k >= 0 && !ln[k]; k--)
+                ;
+            prev = k >= 0 ? ln[k] : "";
+            if (i + 1 < nl && ln[i + 1] && ln[i + 1][0] == '+' && inverted_branch(prev))
+                continue;                   /* a triple's middle: conditional */
+            target = ln[i] + 5;
+            tl = strlen(target);
+            t = tail_rtl_label(ln, nl, target, tl);
+            if (t < 0 || !tail_rtl_body(ln, nl, t, body, &nbody))
+                continue;
+            if (t > i) {
+                for (k = i + 1; k < t && zero_byte_line(ln[k]); k++)
+                    ;
+                if (k == t)
+                    continue;               /* jump_to_next's: it goes whole */
+            }
+            copy = emalloc(strlen(ln[body[0]]) + (nbody > 1 ? strlen(ln[body[1]]) + 1 : 0) + 1);
+            strcpy(copy, ln[body[0]]);
+            if (nbody > 1) {
+                strcat(copy, "\n");
+                strcat(copy, ln[body[1]]);
+            }
+            if (getenv("QBE_DBG_TAIL_RTL"))
+                fprintf(stderr, "tail-rtl %s: %s\n", target, copy[1] == 'r' ? "rtl" : "t?a / rtl");
+            ln[i] = copy;
+            changed = 1;
+            done++;
+        }
+    }
+    return done;
+}
+
 static void
 relax_branches(FILE *in, FILE *out)
 {
@@ -13186,6 +13318,34 @@ relax_branches(FILE *in, FILE *out)
     jt_rewrite(ln, nl);
     if (out)
         width_guard(ln, nl);
+    /* a jump to a bare return is the return: after the guard has read every
+     * jump at 16 bits, before any reach is decided (a copy never lengthens) */
+    if (getenv("QBE_NO_TAIL_RTL") == 0 && tail_rtl(ln, nl)) {
+        /* a `txa` / `tya` copy is two lines in one entry: split it */
+        int extra = 0;
+        char **wide;
+        for (i = 0; i < nl; i++)
+            if (ln[i])
+                for (p = ln[i]; (p = strchr(p, '\n')); p++)
+                    extra++;
+        wide = emalloc((nl + extra + 1) * sizeof *wide);
+        for (i = k = 0; i < nl; i++) {
+            if (!ln[i])
+                continue;
+            for (p = ln[i]; ; ) {
+                char *e = strchr(p, '\n');
+                wide[k++] = p;
+                if (!e)
+                    break;
+                *e = 0;
+                p = e + 1;
+            }
+        }
+        free(ln);
+        ln = wide;
+        nl = k;
+        cap = nl + 1;
+    }
     one_pass = getenv("QBE_SHORT_ONE_PASS") != 0;
     reach_fwd = one_pass ? SHORT_REACH_OLD
                 : getenv("QBE_SHORT_FAULT") ? SHORT_REACH_FWD + 1 : SHORT_REACH_FWD;
