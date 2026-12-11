@@ -3024,6 +3024,165 @@ mark_bswap(Fn *fn)
     free(use);
 }
 
+/* Two bytes packed into a word in five instructions (2026-12-11). The C of
+ * `(u8)a | (b << 8)` (or `(a & 0xFF) | (b << 8)`), either order, reaches
+ * the emitter as
+ *     %l =w extub %a          (or  %l =w and %a, 255)
+ *     %h =w shl %b, 8
+ *     %t =w or %l, %h
+ * and was emitted as `lda a / and.w #$00FF / sta T / lda b / xba /
+ * and.w #$FF00 / ora T` (seven, and a scratch slot). On 16 bits the three
+ * compute, for every a and b, a word whose low byte is a's low byte and
+ * whose high byte is b's low byte (`shl` by 8 drops b's high byte). `or`
+ * becomes `%t =w pack %b, %a` (an op of this emitter alone): b loaded on
+ * 16 bits, `xba` (b's low byte goes to B), `sep #$20`, a loaded on 8 bits
+ * (A's low byte only; B is kept), `rep #$20`: A = b_lo:a_lo. b is arg[0],
+ * the operand loaded first, as for every binary op the dead-store and
+ * slot analyses know (consumes_r0_via_emitload); a is read from its slot,
+ * a register colour or a parameter, never from A. Only when the mask and
+ * the shift are read by the `or` alone (both become nops): with a piece
+ * kept for another use the old form reuses it and is no longer, one
+ * instruction shorter where the mask's value was in A. No range fact is
+ * used. Refused: any Kl
+ * (operands, result or the pieces), a shift other than `shl` by 8, a mask
+ * other than 255, `extsb`. N and Z after it are the 8-bit load's (a's low
+ * byte): nothing reads them from it (the A-cache hit of a following test
+ * keeps its `cmp.w #0`, last_load_emitted; the text rule that drops that
+ * compare walks back over stores only, and stops at `rep`).
+ * QBE_NO_PACK=1 turns it off (the output is the one without the rule);
+ * QBE_PACK_FAULT=1 also takes `and %a, K` for any constant K (wrong for
+ * K != 255): the provoked fault fixture compiler/pack must catch;
+ * QBE_DBG_PACK=1 names each rewrite. */
+static int
+pack_low(Fn *fn, Ins *d, int fault)
+{
+    Ref k;
+
+    if (!d || d->cls != Kw)
+        return 0;
+    if (d->op == Oextub)
+        k = R;
+    else if (d->op == Oand) {
+        if (rtype(d->arg[1]) == RCon && rtype(d->arg[0]) == RTmp)
+            k = d->arg[1];
+        else
+            return 0;
+        if (fn->con[k.val].type != CBits)
+            return 0;
+        if ((fn->con[k.val].bits.i & 0xFFFF) != 0xFF && fault != 1)
+            return 0;
+    } else
+        return 0;
+    return rtype(d->arg[0]) == RTmp && d->arg[0].val >= Tmp0
+        && fn->tmp[d->arg[0].val].cls == Kw;
+}
+
+static int
+pack_high(Fn *fn, Ins *d)
+{
+    Con *c;
+
+    if (!d || d->op != Oshl || d->cls != Kw || rtype(d->arg[0]) != RTmp
+        || d->arg[0].val < Tmp0 || fn->tmp[d->arg[0].val].cls != Kw
+        || rtype(d->arg[1]) != RCon)
+        return 0;
+    c = &fn->con[d->arg[1].val];
+    return c->type == CBits && c->bits.i == 8;
+}
+
+static void
+mark_pack(Fn *fn)
+{
+    Blk *b;
+    Ins *i, **def;
+    Phi *p;
+    int *use, a, n, t, fault, nnop = 0;
+    const char *fe;
+
+    if (getenv("QBE_NO_PACK"))
+        return;
+    fe = getenv("QBE_PACK_FAULT");
+    fault = fe ? atoi(fe) : 0;
+    def = calloc((size_t)fn->ntmp, sizeof *def);
+    use = calloc((size_t)fn->ntmp, sizeof *use);
+    if (!def || !use)
+        die("out of memory");
+    for (b = fn->start; b; b = b->link) {
+        for (p = b->phi; p; p = p->link)
+            for (n = 0; n < (int)p->narg; n++)
+                if (rtype(p->arg[n]) == RTmp)
+                    use[p->arg[n].val]++;
+        for (i = b->ins; i < &b->ins[b->nins]; i++) {
+            if (rtype(i->to) == RTmp)
+                def[i->to.val] = i;
+            for (a = 0; a < 2; a++)
+                if (rtype(i->arg[a]) == RTmp)
+                    use[i->arg[a].val]++;
+        }
+        if (rtype(b->jmp.arg) == RTmp)
+            use[b->jmp.arg.val]++;
+    }
+    for (b = fn->start; b; b = b->link)
+        for (i = b->ins; i < &b->ins[b->nins]; i++) {
+            Ins *dl, *dh;
+            Ref lo, hi;
+
+            if (i->op != Oor || i->cls != Kw
+                || rtype(i->to) != RTmp
+                || rtype(i->arg[0]) != RTmp || rtype(i->arg[1]) != RTmp
+                || i->arg[0].val < Tmp0 || i->arg[1].val < Tmp0
+                || req(i->arg[0], i->arg[1]))
+                continue;
+            dl = def[i->arg[0].val];
+            dh = def[i->arg[1].val];
+            if (!(pack_low(fn, dl, fault) && pack_high(fn, dh))) {
+                Ins *s = dl;
+                dl = dh;
+                dh = s;
+                if (!(pack_low(fn, dl, fault) && pack_high(fn, dh)))
+                    continue;
+            }
+            /* both pieces read by the `or` alone: a mask or a shift kept
+             * for another use leaves its value in A for the old form, which
+             * then costs no more (audioSetVoiceVolume: one instruction more
+             * with a piece kept) */
+            if (use[i->arg[0].val] != 1 || use[i->arg[1].val] != 1)
+                continue;
+            lo = dl->arg[0];
+            hi = dh->arg[0];
+            if (getenv("QBE_DBG_PACK"))
+                fprintf(stderr, "PACK %s: %%%s = pack %%%s, %%%s\n", fn->name,
+                        fn->tmp[i->to.val].name, fn->tmp[hi.val].name,
+                        fn->tmp[lo.val].name);
+            for (a = 0; a < 2; a++) {
+                t = i->arg[a].val;
+                if (--use[t] == 0) {
+                    Ins *d = def[t];
+                    use[d->arg[0].val]--;
+                    *d = (Ins){.op = Onop};
+                    def[t] = 0;
+                }
+            }
+            i->op = Opack;
+            i->arg[0] = hi;
+            i->arg[1] = lo;
+            use[hi.val]++;
+            use[lo.val]++;
+            nnop++;
+        }
+    /* the emitter lowers no nop: the dead pieces leave their block */
+    if (nnop)
+        for (b = fn->start; b; b = b->link) {
+            Ins *w = b->ins;
+            for (i = b->ins; i < &b->ins[b->nins]; i++)
+                if (i->op != Onop)
+                    *w++ = *i;
+            b->nins = (uint)(w - b->ins);
+        }
+    free(def);
+    free(use);
+}
+
 /* Byte-pair store fusion (C1 audit, 2026-07-19). The C idiom for a
  * 16-bit value written to 8-bit MMIO as two bytes —
  *     storeb %v, [constA]
@@ -5128,6 +5287,20 @@ emitins(Ins *i, Fn *fn)
             fprintf(outf, "\tsec\n");
             emitop2("sbc", r1, fn);
         }
+        emitstore(i->to, fn);
+        break;
+
+    case Opack:
+        /* mark_pack: A = r0's low byte : r1's low byte. r0 on 16 bits,
+         * its low byte to B; r1 on 8 bits, A's low byte alone. The
+         * A-cache is dropped between: what it held is in B now. */
+        emitload(r0, fn);
+        fprintf(outf, "\txba\n");
+        acache_invalidate();
+        emit_sep20();
+        emitload(r1, fn);
+        emit_rep20();
+        acache_invalidate();
         emitstore(i->to, fn);
         break;
 
@@ -13818,6 +13991,7 @@ w65816_emitfn(Fn *fn, FILE *f)
     leaf_opt = (fn->leaf || all_calls_are_tail(fn)) && !fn->dynalloc;
     alias_opt = leaf_opt || (!fn->dynalloc && !getenv("QBE_NO_NONLEAF_ALIAS"));
     mark_bswap(fn);             /* before every analysis: an IR rewrite */
+    mark_pack(fn);              /* likewise (after bswap: no shape is both) */
     eq_swap_fn = fn;            /* eq_word_load reads its definitions */
     count_temp_uses(fn);
     mark_near_indexed(fn);      /* S4: is_far() reads it, so first */
