@@ -12895,13 +12895,152 @@ jump_to_next(char **ln, int nl, int i)
     return 1;
 }
 
+/* A compare repeated across one branch is dropped (2026-12-11). Line i is
+ * `\tcmp`, `\tcpx` or `\tcpy`; when the lines after it are, in order, lines
+ * that emit no byte, at most ONE conditional branch (bcc bcs beq bne bmi
+ * bpl bvc bvs: not bra, not jmp), lines that emit no byte, then a line
+ * textually identical to line i, that second compare goes. No branch at all
+ * is the case of a branch jump_to_next drops in the same sweep (`cmp #165 /
+ * beq @next / @next: cmp #165`, sa1IsReady): a sweep reaching the first
+ * compare before the branch takes it anyway, so the rule says so. A branch
+ * changes no
+ * register, no flag and no memory, so the second compare reads the same
+ * register and the same operand and sets N, Z and C as the first left them.
+ * The way in through the fall-through is the only one: every line between
+ * the two that is not the branch must be a comment, an empty line or a
+ * named `@` label that no other line of the function's text names (nor the
+ * jump tables' text), and a `+`/`-` label, a `.ACCU`/`.INDEX` (the
+ * assembler's width), any other label refuse. The operand must be an
+ * immediate, a stack slot (`N,s`) or a named symbol, possibly `,x`/`,y`:
+ * a numeric address may be an I/O register, whose second read is a read of
+ * its own, and an indirect operand is refused too. Measured on the
+ * examples and the library (192 `.c.asm`, cproc already testing a switch
+ * leaf for equality alone): 34 compares dropped, the second compare of a
+ * switch's inner node (`cmp #k / beq @case / @switch_ne: cmp #k / bcc`)
+ * and four `cmp #165` of sa1IsReady; the C functions of the example ROMs
+ * 39 bytes shorter, 9 of 67 ROMs change. It runs in the sweeps of
+ * relax_branches, after every text rule (none after it may count on the
+ * second compare) and with the branch decisions: dropping a line only
+ * shortens the text, so a reach decided before stays true and the next
+ * sweep counts it out. QBE_NO_CMP_REPEAT=1 keeps them. Returns 1 when it
+ * dropped a line. */
+static int
+label_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+           || c == '_' || c == '.';
+}
+
+static int
+label_named_elsewhere(char **ln, int nl, int def, const char *name, size_t nlen)
+{
+    int k;
+    const char *s, *e;
+
+    /* `name` is the label's line: only its first nlen bytes are the name
+     * (the first version searched for the whole line, `:` included, and
+     * found no `bra @mid.9`: check cmp_repeat_ref) */
+    for (k = 0; k < nl; k++) {
+        if (k == def || !ln[k])
+            continue;
+        for (s = ln[k], e = s + strlen(s); s + nlen <= e; s++)
+            if (memcmp(s, name, nlen) == 0 && !label_char(s[nlen]))
+                return 1;
+    }
+    if (jt_tail && jt_tail_len)
+        for (s = jt_tail, e = jt_tail + jt_tail_len; s + nlen <= e; s++)
+            if (memcmp(s, name, nlen) == 0 && (s + nlen == e || !label_char(s[nlen])))
+                return 1;
+    return 0;
+}
+
+static int
+cmp_repeat_operand_ok(const char *p)
+{
+    const char *op;
+
+    /* `\tcmp`, `\tcpx`, `\tcpy`, an optional width suffix, one space */
+    op = p + 4;
+    if (op[0] == '.' && (op[1] == 'b' || op[1] == 'w' || op[1] == 'l'))
+        op += 2;
+    if (*op != ' ')
+        return 0;
+    op++;
+    if (*op == '#')
+        return op[1] != 0;
+    if (*op >= '0' && *op <= '9') {         /* N,s */
+        while (*op >= '0' && *op <= '9')
+            op++;
+        return strcmp(op, ",s") == 0;
+    }
+    if (!((*op >= 'a' && *op <= 'z') || (*op >= 'A' && *op <= 'Z') || *op == '_'))
+        return 0;                           /* `$addr`, `[..]`, `(..)`, `@..` */
+    while ((*op >= 'a' && *op <= 'z') || (*op >= 'A' && *op <= 'Z') || (*op >= '0' && *op <= '9')
+           || *op == '_' || *op == '.' || *op == '+')
+        op++;
+    return *op == 0 || strcmp(op, ",x") == 0 || strcmp(op, ",y") == 0;
+}
+
+static int
+cmp_repeat(char **ln, int nl, int i)
+{
+    const char *p = ln[i], *q;
+    int k, branches = 0;
+
+    if (strncmp(p, "\tcmp", 4) != 0 && strncmp(p, "\tcpx", 4) != 0
+        && strncmp(p, "\tcpy", 4) != 0)
+        return 0;
+    if (!cmp_repeat_operand_ok(p))
+        return 0;
+    for (k = i + 1; k < nl; k++) {
+        q = ln[k];
+        if (!q || *q == 0 || *q == ';')
+            continue;
+        if (*q == '\t' || *q == ' ') {
+            const char *s = q;
+            while (*s == '\t' || *s == ' ')
+                s++;
+            if (*s == 0 || *s == ';')
+                continue;
+            if (q[0] == '\t' && strcmp(q, p) == 0)
+                break;                      /* the second compare */
+            if (q[0] == '\t' && strlen(q) > 5 && q[4] == ' ' && branches == 0
+                && (strncmp(q + 1, "bcc", 3) == 0 || strncmp(q + 1, "bcs", 3) == 0
+                    || strncmp(q + 1, "beq", 3) == 0 || strncmp(q + 1, "bne", 3) == 0
+                    || strncmp(q + 1, "bmi", 3) == 0 || strncmp(q + 1, "bpl", 3) == 0
+                    || strncmp(q + 1, "bvc", 3) == 0 || strncmp(q + 1, "bvs", 3) == 0)) {
+                branches++;
+                continue;
+            }
+            return 0;                       /* an instruction, `.ACCU`, `.INDEX` */
+        }
+        if (*q == '@') {
+            const char *c = strchr(q, ':');
+            size_t nlen;
+            if (!c || c[1] != 0)
+                return 0;
+            nlen = (size_t)(c - q);
+            if (strcspn(q, " \t;") < nlen || nlen < 2)
+                return 0;
+            if (label_named_elsewhere(ln, nl, k, q, nlen))
+                return 0;                   /* another way in */
+            continue;
+        }
+        return 0;                           /* `+`/`-`, any other label */
+    }
+    if (k >= nl)
+        return 0;
+    ln[k] = 0;
+    return 1;
+}
+
 static void
 relax_branches(FILE *in, FILE *out)
 {
     long size;
     char *buf, *p, **ln;
     int nl = 0, cap = 0, i, k, t, dist, shared;
-    int one_pass, reach_fwd, reach_back, sweeps, changed, ok, use_bra, use_next;
+    int one_pass, reach_fwd, reach_back, sweeps, changed, ok, use_bra, use_next, use_cmprep;
     const char *inv, *target;
     size_t tl;
 
@@ -13054,6 +13193,11 @@ relax_branches(FILE *in, FILE *out)
     reach_back = one_pass ? SHORT_REACH_OLD : SHORT_REACH_BACK;
     use_bra = getenv("QBE_NO_BRA") == 0;
     use_next = getenv("QBE_NO_JUMP_NEXT") == 0;
+    /* in the sweeps: a dropped compare only shortens the text, so every
+     * reach decided before stays true, and the next sweep's bounds count
+     * it out; a jump dropped by jump_to_next can bring two compares
+     * together across one branch, which the next sweep then takes */
+    use_cmprep = getenv("QBE_NO_CMP_REPEAT") == 0;
     sweeps = 0;
     do {
         changed = 0;
@@ -13065,6 +13209,8 @@ relax_branches(FILE *in, FILE *out)
                 changed = 1;
                 continue;
             }
+            if (use_cmprep && cmp_repeat(ln, nl, i))
+                changed = 1;
             if (use_bra && strncmp(ln[i], "\tjmp @", 6) == 0
                 && jump_to_bra(ln, nl, i, reach_fwd, reach_back)) {
                 changed = 1;
