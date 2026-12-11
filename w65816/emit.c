@@ -12813,13 +12813,95 @@ jump_to_bra(char **ln, int nl, int i, int reach_fwd, int reach_back)
     return 1;
 }
 
+/* A jump to the next instruction is dropped (2026-12-11). A `jmp @T`,
+ * `bra @T`, `bxx @T` or `bxx +` whose target is reached through lines that
+ * emit no byte (named labels alone, `+`/`-` alone, comments, empty lines,
+ * `.ACCU`/`.INDEX`) lands where the processor goes anyway: a jump changes
+ * no register and no flag, so the line goes. A named target must be
+ * defined once in the function's text; `bxx +` takes the first `+` line,
+ * which is its own target. Measured on the examples and the library (192
+ * `.c.asm`): 53 of 1801 local jumps went to the next instruction (the
+ * empty branch of an `if`, a `switch` default placed after its test).
+ * QBE_NO_JUMP_NEXT=1 keeps them. Returns 1 when it dropped the line. */
+static int
+zero_byte_line(const char *p)
+{
+    if (!p || *p == 0 || *p == ';')
+        return 1;
+    if (*p == '+' || *p == '-') {
+        while (*p == '+' || *p == '-')
+            p++;
+        return *p == 0;
+    }
+    if (*p == '\t' || *p == ' ') {
+        while (*p == '\t' || *p == ' ')
+            p++;
+        return *p == 0 || *p == ';' || strncmp(p, ".ACCU", 5) == 0
+               || strncmp(p, ".INDEX", 6) == 0;
+    }
+    if (*p == '@' || *p == '_' || (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')) {
+        const char *c = strchr(p, ':');
+        return c && c[1] == 0 && strcspn(p, " \t;") > (size_t)(c - p);
+    }
+    return 0;
+}
+
+static int
+jump_to_next(char **ln, int nl, int i)
+{
+    const char *p = ln[i], *target;
+    size_t tl;
+    int k, t = -1;
+
+    if (p[0] != '\t')
+        return 0;
+    if (strncmp(p, "\tjmp @", 6) == 0 || strncmp(p, "\tbra @", 6) == 0)
+        target = p + 5;
+    else if (p[4] == ' ' && (strncmp(p + 1, "bcc", 3) == 0 || strncmp(p + 1, "bcs", 3) == 0
+                             || strncmp(p + 1, "beq", 3) == 0 || strncmp(p + 1, "bne", 3) == 0
+                             || strncmp(p + 1, "bmi", 3) == 0 || strncmp(p + 1, "bpl", 3) == 0
+                             || strncmp(p + 1, "bvc", 3) == 0 || strncmp(p + 1, "bvs", 3) == 0))
+        target = p + 5;
+    else
+        return 0;
+    if (strcmp(target, "+") == 0) {
+        for (k = i + 1; k < nl; k++) {
+            if (ln[k] && ln[k][0] == '+' && ln[k][1] != '+') {
+                ln[i] = 0;
+                return 1;
+            }
+            if (!zero_byte_line(ln[k]))
+                return 0;
+        }
+        return 0;
+    }
+    tl = strlen(target);
+    if (tl < 2 || target[0] != '@'
+        || target[strspn(target, "@._abcdefghijklmnopqrstuvwxyz"
+                         "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")] != 0)
+        return 0;
+    for (k = 0; k < nl; k++)
+        if (ln[k] && strncmp(ln[k], target, tl) == 0 && strcmp(ln[k] + tl, ":") == 0) {
+            if (t >= 0)
+                return 0;
+            t = k;
+        }
+    if (t <= i)
+        return 0;
+    for (k = i + 1; k < t; k++)
+        if (!zero_byte_line(ln[k]))
+            return 0;
+    ln[i] = 0;
+    return 1;
+}
+
 static void
 relax_branches(FILE *in, FILE *out)
 {
     long size;
     char *buf, *p, **ln;
     int nl = 0, cap = 0, i, k, t, dist, shared;
-    int one_pass, reach_fwd, reach_back, sweeps, changed, ok, use_bra;
+    int one_pass, reach_fwd, reach_back, sweeps, changed, ok, use_bra, use_next;
     const char *inv, *target;
     size_t tl;
 
@@ -12971,6 +13053,7 @@ relax_branches(FILE *in, FILE *out)
                 : getenv("QBE_SHORT_FAULT") ? SHORT_REACH_FWD + 1 : SHORT_REACH_FWD;
     reach_back = one_pass ? SHORT_REACH_OLD : SHORT_REACH_BACK;
     use_bra = getenv("QBE_NO_BRA") == 0;
+    use_next = getenv("QBE_NO_JUMP_NEXT") == 0;
     sweeps = 0;
     do {
         changed = 0;
@@ -12978,6 +13061,10 @@ relax_branches(FILE *in, FILE *out)
         for (i = 0; i < nl; i++) {
             if (!ln[i])
                 continue;
+            if (use_next && jump_to_next(ln, nl, i)) {
+                changed = 1;
+                continue;
+            }
             if (use_bra && strncmp(ln[i], "\tjmp @", 6) == 0
                 && jump_to_bra(ln, nl, i, reach_fwd, reach_back)) {
                 changed = 1;
