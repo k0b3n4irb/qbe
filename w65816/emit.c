@@ -13165,6 +13165,50 @@ tail_rtl(char **ln, int nl)
     return done;
 }
 
+/* A conditional jump to a bare return is the return too (2026-12-12). The
+ * triple `bxx + / jmp @L / +` (or `bra @L` in the middle) that the sweeps
+ * left long, @L defined once in the function's text and opening `rtl` alone
+ * (tail_rtl_body, labels and comments before it), becomes `bxx + / rtl /
+ * +`: the middle runs only when bxx is not taken, and a jump changes no
+ * register, flag, memory nor stack pointer, so running the `rtl` in its
+ * place is the same program; `bxx +` still skips one line, now 1 byte (5
+ * bytes for the triple against 3; 4 against 3 with a `bra`). Run only once
+ * the sweeps have reached their fixed point: a triple they shorten is 2
+ * bytes, better than 3, so the shortened ones are never touched; the copy
+ * only shortens the text, so every reach decided stays true, and the sweeps
+ * run again for what it brings within reach. `txa` / `tya` then `rtl` is
+ * not taken (the brief of the lot: bare `rtl`; 4 bytes against 5, against 4
+ * with a `bra`). QBE_NO_TAIL_RTL=1 turns it off with tail_rtl. Returns the
+ * number of triples rewritten. */
+static int
+tail_rtl_cond(char **ln, int nl)
+{
+    int i, t, body[2], nbody, done = 0;
+
+    for (i = 0; i + 2 < nl; i++) {
+        const char *target;
+        char *copy;
+
+        if (!ln[i] || !ln[i + 1] || !ln[i + 2] || !inverted_branch(ln[i])
+            || (strncmp(ln[i + 1], "\tjmp @", 6) != 0
+                && strncmp(ln[i + 1], "\tbra @", 6) != 0)
+            || strcmp(ln[i + 2], "+") != 0)
+            continue;
+        target = ln[i + 1] + 5;
+        t = tail_rtl_label(ln, nl, target, strlen(target));
+        if (t < 0 || !tail_rtl_body(ln, nl, t, body, &nbody)
+            || nbody != 1 || strcmp(ln[body[0]], "\trtl") != 0)
+            continue;
+        if (getenv("QBE_DBG_TAIL_RTL"))
+            fprintf(stderr, "tail-rtl %s: conditional rtl\n", target);
+        copy = emalloc(5);
+        strcpy(copy, "\trtl");
+        ln[i + 1] = copy;
+        done++;
+    }
+    return done;
+}
+
 static void
 relax_branches(FILE *in, FILE *out)
 {
@@ -13358,6 +13402,7 @@ relax_branches(FILE *in, FILE *out)
      * together across one branch, which the next sweep then takes */
     use_cmprep = getenv("QBE_NO_CMP_REPEAT") == 0;
     sweeps = 0;
+sweep_again:
     do {
         changed = 0;
         sweeps++;
@@ -13431,6 +13476,11 @@ relax_branches(FILE *in, FILE *out)
             }
         }
     } while (changed && !one_pass);
+    /* the triples left long whose middle jumps to a bare `rtl` take it in
+     * place (a shortened triple, 2 bytes, is better and is never touched);
+     * the text only got shorter: sweep again for what came within reach */
+    if (getenv("QBE_NO_TAIL_RTL") == 0 && tail_rtl_cond(ln, nl) && !one_pass)
+        goto sweep_again;
     if (getenv("QBE_DBG_SHORT"))
         fprintf(stderr, "short-branch sweeps %d\n", sweeps);
     for (i = 0; i < nl; i++) {
