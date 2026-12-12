@@ -13389,6 +13389,306 @@ peephole_pop_merge(char **ln, int nl)
     return done;
 }
 
+/* The release of a call waits for the next release (2026-12-12). After
+ * `jsl` the emitter releases the call's arguments at once (a release of
+ * peephole_pop_merge: V, R, or one or more `plx`); when the same straight
+ * line of text reaches another V or R release (the next call's, or the
+ * epilogue's), the first one can go and its bytes are added to that one.
+ * Between the two (the window) the stack pointer is then n1 bytes lower,
+ * nothing else changes: the released bytes were the old arguments, which
+ * nothing reads again, and no data moves. So:
+ *
+ *   - every `N,s` / `(N,s),y` of the window that reaches above the bytes
+ *     the window pushed itself (N > depth, depth counted with pha / pea /
+ *     phk / pla / plx and the accumulator's width) reads N + n1; one that
+ *     reaches only the window's own pushes stays; one that straddles the
+ *     two, or would pass 255 (the stack-relative operand is a byte),
+ *     refuses;
+ *   - what the dropped release left behind must be dead: A (V sets it to
+ *     the new S), X (R puts the result there, plx the pulled word), the
+ *     flags (V and R: N Z C V; plx: N Z). Each is dead when, walking the
+ *     window and then the second release in order, it is written before
+ *     anything reads it; a `jsl` writes A, X and every flag (caller-saved,
+ *     ABI.md). X still live after a second V must be dead after it
+ *     (pm_x_dead).
+ *
+ * Every line of the window must be an instruction of a closed list (loads,
+ * stores, pushes and pulls named above, transfers but those of S, ALU and
+ * shifts, compares, clc / sec, `bit`, `xba`, `jsl`, `rep` / `sep #$20`);
+ * a label, a branch, a jump, `rtl`, a directive, a transfer from or to S
+ * (an address of a local is computed from it), any other stack form, or
+ * an instruction not in the list refuses. The width of A is 16 bits after
+ * a V or R release (`adc.w`); after `plx` it is unknown until a `rep` or
+ * `sep #$20`, and any width-dependent line before refuses. At most 128
+ * bytes wait. A release that took the bytes of another is tried again
+ * against the next one (chains). QBE_NO_POP_DEFER=1 turns it off
+ * (byte-identical output), QBE_DBG_POP_DEFER=1 names each deferral,
+ * QBE_POP_DEFER_FAULT=1 is the provoked fault (the `N,s` of the window are
+ * not adjusted). Returns the number of releases removed. */
+enum { PD_N = 1, PD_Z = 2, PD_C = 4, PD_V = 8, PD_NZ = 3, PD_ALL = 15 };
+
+typedef struct {
+    int ra, wa, rx, wx, rf, wf;
+    int push;           /* bytes pushed (+) or pulled (-); 99: A-sized */
+    int wide;           /* 1: width matters (pha, pla, N,s) */
+} PdIns;
+
+static int
+pd_class(const char *l, PdIns *c)
+{
+    const char *op;
+    char mn[4];
+    int acc;
+
+    memset(c, 0, sizeof *c);
+    if (!l || l[0] != '\t' || !l[1] || !l[2] || !l[3]
+        || (l[4] && l[4] != ' ' && l[4] != '.'))
+        return 0;
+    memcpy(mn, l + 1, 3);
+    mn[3] = 0;
+    op = pp_operand(l);
+    acc = *op == 0 || strcmp(op, "a") == 0;
+    if (strstr(op, ",x") || strstr(op, ",X"))
+        c->rx = 1;
+#define PD(m) (strcmp(mn, m) == 0)
+    if (PD("lda"))
+        c->wa = 1, c->wf = PD_NZ;
+    else if (PD("ldx"))
+        c->wx = 1, c->wf = PD_NZ;
+    else if (PD("ldy"))
+        c->wf = PD_NZ;
+    else if (PD("sta"))
+        c->ra = 1;
+    else if (PD("stx"))
+        c->rx = 1;
+    else if (PD("sty") || PD("stz"))
+        ;
+    else if (PD("pha"))
+        c->ra = 1, c->push = 99, c->wide = 1;
+    else if (PD("pea"))
+        c->push = 2;
+    else if (PD("phk"))
+        c->push = 1;
+    else if (PD("pla"))
+        c->wa = 1, c->wf = PD_NZ, c->push = -99, c->wide = 1;
+    else if (PD("plx"))
+        c->wx = 1, c->wf = PD_NZ, c->push = -2;
+    else if (PD("tax"))
+        c->ra = 1, c->wx = 1, c->wf = PD_NZ;
+    else if (PD("tay"))
+        c->ra = 1, c->wf = PD_NZ;
+    else if (PD("txa"))
+        c->rx = 1, c->wa = 1, c->wf = PD_NZ;
+    else if (PD("tya"))
+        c->wa = 1, c->wf = PD_NZ;
+    else if (PD("txy"))
+        c->rx = 1, c->wf = PD_NZ;
+    else if (PD("tyx"))
+        c->wx = 1, c->wf = PD_NZ;
+    else if (PD("inx") || PD("dex"))
+        c->rx = 1, c->wx = 1, c->wf = PD_NZ;
+    else if (PD("iny") || PD("dey"))
+        c->wf = PD_NZ;
+    else if (PD("clc") || PD("sec"))
+        c->wf = PD_C;
+    else if (PD("adc") || PD("sbc"))
+        c->ra = 1, c->wa = 1, c->rf = PD_C, c->wf = PD_ALL;
+    else if (PD("and") || PD("ora") || PD("eor"))
+        c->ra = 1, c->wa = 1, c->wf = PD_NZ;
+    else if (PD("cmp"))
+        c->ra = 1, c->wf = PD_NZ | PD_C;
+    else if (PD("cpx"))
+        c->rx = 1, c->wf = PD_NZ | PD_C;
+    else if (PD("cpy"))
+        c->wf = PD_NZ | PD_C;
+    else if (PD("bit"))
+        c->ra = 1, c->wf = op[0] == '#' ? PD_Z : PD_NZ | PD_V;
+    else if (PD("asl") || PD("lsr")) {
+        if (acc)
+            c->ra = 1, c->wa = 1;
+        c->wf = PD_NZ | PD_C;
+    } else if (PD("rol") || PD("ror")) {
+        if (acc)
+            c->ra = 1, c->wa = 1;
+        c->rf = PD_C, c->wf = PD_NZ | PD_C;
+    } else if (PD("inc") || PD("dec")) {
+        if (acc)
+            c->ra = 1, c->wa = 1;
+        c->wf = PD_NZ;
+    } else if (PD("xba"))
+        c->ra = 1, c->wa = 1, c->wf = PD_NZ;
+    else if (PD("jsl")) {
+        if (strchr(op, '[') || strchr(op, '('))
+            return 0;
+        c->wa = 1, c->wx = 1, c->wf = PD_ALL;
+    } else if (PD("rep") || PD("sep")) {
+        if (strcmp(op, "#$20") != 0)
+            return 0;
+    } else
+        return 0;
+#undef PD
+    return 1;
+}
+
+/* A stack operand: `N,s` (*ind 0) or `(N,s),y` (*ind 1) -> N; -1 for no
+ * `,s` in the operand, -2 for a form not understood. */
+static int
+pd_slot(const char *op, int *ind)
+{
+    const char *p = op;
+    char *e;
+    long n;
+
+    if (!strstr(op, ",s") && !strstr(op, ",S"))
+        return -1;
+    *ind = 0;
+    if (*p == '(') {
+        *ind = 1;
+        p++;
+    }
+    if (*p < '0' || *p > '9')
+        return -2;
+    n = strtol(p, &e, 10);
+    if (*ind ? strcmp(e, ",s),y") != 0 : strcmp(e, ",s") != 0)
+        return -2;
+    return n >= 0 && n <= 255 ? (int)n : -2;
+}
+
+/* The release right after line `jsl` at i: kind V, R or P (a run of
+ * plx), its bytes, its lines (at most 6 for V / R, 8 plx). */
+static int
+pd_release(char **ln, int nl, int i, int *n, int *adc, int *end, int at[8], int *nat)
+{
+    int k = pm_next(ln, nl, i), kind;
+
+    if (k >= nl)
+        return 0;
+    if (strcmp(ln[k], "\tplx") == 0) {
+        int c = 0;
+        while (k < nl && strcmp(ln[k], "\tplx") == 0 && c < 8) {
+            at[c++] = k;
+            k = pm_next(ln, nl, k);
+        }
+        *n = 2 * c;
+        *nat = c;
+        *end = k;
+        return 'P';
+    }
+    kind = pm_parse(ln, nl, k, n, adc, end, at);
+    if (kind != 'V' && kind != 'R')
+        return 0;
+    *nat = kind == 'R' ? 6 : 4;
+    return kind;
+}
+
+static int
+peephole_pop_defer(char **ln, int nl)
+{
+    int i, done = 0, fault = getenv("QBE_POP_DEFER_FAULT") != 0;
+    int *fix = emalloc(nl * sizeof *fix), *fixn = emalloc(nl * sizeof *fixn);
+
+    for (i = 0; i < nl; i++) {
+        int k1, n1, adc1 = -1, end1, at1[8], nat1, k, k2, n2, adc2 = -1, end2, at2[8];
+        int needA, needX, needF, depth = 0, a8, nfix = 0, ok = 1, sum;
+        PdIns c;
+
+        if (!ln[i] || strncmp(ln[i], "\tjsl ", 5) != 0)
+            continue;
+        k1 = pd_release(ln, nl, i, &n1, &adc1, &end1, at1, &nat1);
+        if (!k1)
+            continue;
+        needA = k1 == 'V';
+        needX = k1 != 'V';
+        needF = k1 == 'P' ? PD_NZ : PD_ALL;
+        a8 = k1 == 'P' ? -1 : 0;
+        for (k = end1; ; k = pm_next(ln, nl, k)) {
+            int ind, s, w;
+            if (k >= nl) {
+                ok = 0;
+                break;
+            }
+            k2 = pm_parse(ln, nl, k, &n2, &adc2, &end2, at2);
+            if (k2 == 'V' || k2 == 'R')
+                break;
+            if (!pd_class(ln[k], &c)) {
+                ok = 0;
+                break;
+            }
+            if (pp_is(ln[k], "rep"))
+                a8 = 0;
+            else if (pp_is(ln[k], "sep"))
+                a8 = 1;
+            s = pd_slot(pp_operand(ln[k]), &ind);
+            if (s == -2 || ((s >= 0 || c.wide) && a8 < 0)) {
+                ok = 0;
+                break;
+            }
+            if (s >= 0) {
+                w = ind ? 2 : a8 ? 1 : 2;
+                if (s + w - 1 <= depth)
+                    ;                   /* the window's own pushes */
+                else if (s <= depth || s + n1 > 255) {
+                    ok = 0;
+                    break;
+                } else {
+                    fix[nfix] = k;
+                    fixn[nfix++] = s + n1;
+                }
+            }
+            /* reads before writes */
+            if ((c.ra && needA) || (c.rx && needX) || (c.rf & needF)) {
+                ok = 0;
+                break;
+            }
+            if (c.wa)
+                needA = 0;
+            if (c.wx)
+                needX = 0;
+            needF &= ~c.wf;
+            if (c.push == 99 || c.push == -99)
+                depth += (c.push > 0 ? 1 : -1) * (a8 ? 1 : 2);
+            else
+                depth += c.push;
+            if (depth < 0) {
+                ok = 0;                 /* would pull the bytes that wait */
+                break;
+            }
+        }
+        if (!ok)
+            continue;
+        if (k2 == 'R') {
+            if (needA)
+                continue;               /* its tax reads A */
+        } else if (needX && !pm_x_dead(ln, nl, end2))
+            continue;
+        sum = n1 + n2;
+        if (n1 > 128 || sum > 0x7FFF)
+            continue;
+        if (getenv("QBE_DBG_POP_DEFER"))
+            fprintf(stderr, "pop-defer %c%d to %c%d -> %d (%d stack operands)\n",
+                    k1, n1, k2, n2, sum, nfix);
+        for (k = 0; k < nfix && !fault; k++) {
+            const char *l = ln[fix[k]], *op = pp_operand(l);
+            char *nw = emalloc(strlen(l) + 8);
+            int ind = op[0] == '(';
+            sprintf(nw, "%.*s%s%d%s", (int)(op - l), l, ind ? "(" : "", fixn[k],
+                    ind ? ",s),y" : ",s");
+            ln[fix[k]] = nw;
+        }
+        {
+            char *nw = emalloc(16);
+            sprintf(nw, "\tadc.w #%d", sum);
+            ln[adc2] = nw;
+        }
+        for (k = 0; k < nat1; k++)
+            ln[at1[k]] = 0;
+        done++;
+    }
+    free(fix);
+    free(fixn);
+    return done;
+}
+
 static void
 relax_branches(FILE *in, FILE *out)
 {
@@ -13540,6 +13840,13 @@ relax_branches(FILE *in, FILE *out)
     /* two stack releases in a row are one: after every rule that removes
      * lines (a store gone can make two releases adjacent); it reads no
      * `tcc__lf` and moves nothing between the releases */
+    if (!getenv("QBE_NO_PEEPHOLE") && !getenv("QBE_NO_POP_DEFER")
+        && peephole_pop_defer(ln, nl)) {
+        for (i = k = 0; i < nl; i++)
+            if (ln[i])
+                ln[k++] = ln[i];
+        nl = k;
+    }
     if (!getenv("QBE_NO_PEEPHOLE") && !getenv("QBE_NO_POP_MERGE")
         && peephole_pop_merge(ln, nl)) {
         for (i = k = 0; i < nl; i++)
