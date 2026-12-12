@@ -5133,6 +5133,37 @@ emit_mul_body(FILE *outf, int base)
 /*
  * Emit instruction
  */
+/*
+ * A 32-bit right shift by 8 to 15, the whole byte as byte moves
+ * (shr or sar; the remaining 0..7 bits are left to the caller's loop):
+ *     lo' = (lo >> 8) | (hi << 8)      hi' = hi >> 8 (shr) / sext(hi >> 8) (sar)
+ * Both halves of r0 are read before the half of `to` they could share is
+ * written. Clobbers A and X.
+ */
+static void
+emit_kl_shift_byte(Ref to, Ref r0, int arith, Fn *fn)
+{
+    emitload(r0, fn);
+    fprintf(outf, "\txba\n");
+    fprintf(outf, "\tand.w #$00FF\n");
+    emitstore(to, fn);
+    emit_load_high(r0, fn, 0);
+    fprintf(outf, "\txba\n");
+    fprintf(outf, "\ttax\n");
+    fprintf(outf, "\tand.w #$00FF\n");
+    if (arith) {
+        fprintf(outf, "\tcmp.w #$0080\n");
+        fprintf(outf, "\tbcc +\n");
+        fprintf(outf, "\tora.w #$FF00\n");
+        fprintf(outf, "+\n");
+    }
+    emit_store_high(to, fn);
+    fprintf(outf, "\ttxa\n");
+    fprintf(outf, "\tand.w #$FF00\n");
+    emitop2("ora", to, fn);
+    emitstore(to, fn);
+}
+
 static void
 emitins(Ins *i, Fn *fn)
 {
@@ -6396,12 +6427,19 @@ emitins(Ins *i, Fn *fn)
                 acache_invalidate();
                 break;
             }
-            /* 0 < cnt < 16: cross-half via per-bit sar(high) / ror(low). */
-            emitload(r0, fn);
-            emitstore(i->to, fn);
-            emit_load_high(r0, fn, 0);
-            emit_store_high(i->to, fn);
-            for (int j = 0; j < cnt; j++) {
+            /* 0 < cnt < 16: cross-half via per-bit sar(high) / ror(low);
+             * 8 to 15: the byte move first, the rest per bit. */
+            int j0 = 0;
+            if (cnt >= 8 && !getenv("QBE_NO_KL_BYTE_SHIFT")) {
+                emit_kl_shift_byte(i->to, r0, 1, fn);
+                j0 = 8;
+            } else {
+                emitload(r0, fn);
+                emitstore(i->to, fn);
+                emit_load_high(r0, fn, 0);
+                emit_store_high(i->to, fn);
+            }
+            for (int j = j0; j < cnt; j++) {
                 emit_load_high(i->to, fn, 0);
                 fprintf(outf, "\tcmp.w #$8000\n");
                 fprintf(outf, "\tror a\n");
@@ -6532,12 +6570,19 @@ emitins(Ins *i, Fn *fn)
                 acache_invalidate();
                 break;
             }
-            /* 0 < cnt < 16: cross-half via per-bit lsr(high) / ror(low). */
-            emitload(r0, fn);
-            emitstore(i->to, fn);
-            emit_load_high(r0, fn, 0);
-            emit_store_high(i->to, fn);
-            for (int j = 0; j < cnt; j++) {
+            /* 0 < cnt < 16: cross-half via per-bit lsr(high) / ror(low);
+             * 8 to 15: the byte move first, the rest per bit. */
+            int j0 = 0;
+            if (cnt >= 8 && !getenv("QBE_NO_KL_BYTE_SHIFT")) {
+                emit_kl_shift_byte(i->to, r0, 0, fn);
+                j0 = 8;
+            } else {
+                emitload(r0, fn);
+                emitstore(i->to, fn);
+                emit_load_high(r0, fn, 0);
+                emit_store_high(i->to, fn);
+            }
+            for (int j = j0; j < cnt; j++) {
                 emit_load_high(i->to, fn, 0);
                 fprintf(outf, "\tlsr a\n");
                 emit_store_high(i->to, fn);
