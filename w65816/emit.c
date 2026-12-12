@@ -13209,6 +13209,186 @@ tail_rtl_cond(char **ln, int nl)
     return done;
 }
 
+/* Two stack releases in a row are one (2026-12-12). After a call the
+ * emitter releases the arguments with `tsa / clc / adc.w #N / tas` (void
+ * call) or `tax / tsa / clc / adc.w #N / tas / txa` (a result in A), or with
+ * `plx` per word for 2 or 4 bytes; the epilogue releases the frame the same
+ * way. The last call of a function is then released, and the frame right
+ * after it, by two sequences with nothing between them. Merged (only
+ * comments and empty lines between, any other line refuses: a label, a
+ * directive, an instruction):
+ *
+ *   V a + V b      -> V a+b      V = tsa / clc / adc.w #N / tas
+ *   R a + R b      -> R a+b      R = tax / V / txa
+ *   R a + V b      -> tax / V a+b
+ *   plx + R b      -> R b+2
+ *   plx + V b      -> V b+2      when X is dead after
+ *   V a + plx      -> V a+2      when X is dead after
+ *   R a + plx      -> R a+2      when X is dead after
+ *
+ * Why each is the same program. The stack lives in bank $00 below $2000
+ * (crt0) and each add releases bytes that were pushed, so S + a + b never
+ * passes $FFFF nor $7FFF: neither add carries nor overflows, C = 0 and
+ * V = 0 after the one add as after the two, and N, Z come from the same A
+ * (the final S). R + R: after the first `txa`, A = X, and `tax` copies it
+ * back, so X and A leave unchanged. R + V: the second `tsa` overwrites the
+ * first `txa`'s A and the `adc` its flags; the `tax` stays, X is the same.
+ * plx + R: the `tax` overwrites what `plx` put in X, and the stack moves by
+ * the same 2 bytes (a `plx` reads memory that nothing reads afterwards: the
+ * byte is released either way). The other three leave X different (the
+ * word pulled, or X unchanged), so they are taken only when X is dead after
+ * them: the next instruction (comments skipped) is `rtl` (X is
+ * caller-saved, ABI.md) or writes X without reading it (`ldx`, `tax`,
+ * `tsx`, `tyx`, `plx`); anything else, labels and branches included,
+ * refuses. A merge can make a new pair: the same place is tried again.
+ * Only lines are removed and one `adc.w` rewritten, and nothing between
+ * the two sequences moves: every `N,s` outside them reads the same slot.
+ * Two or more `plx` alone stay (2 bytes for 4, fewer than the 6 of V).
+ * QBE_NO_POP_MERGE=1 turns it off (byte-identical output),
+ * QBE_DBG_POP_MERGE=1 names each merge. Returns the number of merges. */
+static int
+pm_next(char **ln, int nl, int i)
+{
+    for (i++; i < nl; i++) {
+        const char *s;
+        if (!ln[i])
+            continue;
+        s = ln[i] + strspn(ln[i], "\t ");
+        if (*s == 0 || *s == ';')
+            continue;
+        break;
+    }
+    return i;
+}
+
+/* At line i: a release. Returns its kind ('V', 'R', 'P' for plx, 0 for
+ * none), its bytes in *n, the line of its `adc` in *adc (V, R), the line
+ * after it in *end (pm_next of its last line), and its lines in at[]. */
+static int
+pm_parse(char **ln, int nl, int i, int *n, int *adc, int *end, int at[6])
+{
+    int k = i, c = 0, r = 0, v;
+    char *e;
+
+    if (i >= nl || !ln[i])
+        return 0;
+    if (strcmp(ln[i], "\tplx") == 0) {
+        *n = 2;
+        at[0] = i;
+        *end = pm_next(ln, nl, i);
+        return 'P';
+    }
+    if (strcmp(ln[k], "\ttax") == 0) {
+        r = 1;
+        at[c++] = k;
+        k = pm_next(ln, nl, k);
+    }
+    if (k >= nl || strcmp(ln[k], "\ttsa") != 0)
+        return 0;
+    at[c++] = k;
+    k = pm_next(ln, nl, k);
+    if (k >= nl || strcmp(ln[k], "\tclc") != 0)
+        return 0;
+    at[c++] = k;
+    k = pm_next(ln, nl, k);
+    if (k >= nl || strncmp(ln[k], "\tadc.w #", 8) != 0)
+        return 0;
+    v = (int)strtol(ln[k] + 8, &e, 10);
+    if (e == ln[k] + 8 || *e != 0 || v <= 0 || v > 0x7FFF)
+        return 0;
+    *adc = k;
+    at[c++] = k;
+    k = pm_next(ln, nl, k);
+    if (k >= nl || strcmp(ln[k], "\ttas") != 0)
+        return 0;
+    at[c++] = k;
+    k = pm_next(ln, nl, k);
+    if (r) {
+        if (k >= nl || strcmp(ln[k], "\ttxa") != 0)
+            return 0;
+        at[c++] = k;
+        k = pm_next(ln, nl, k);
+    }
+    *n = v;
+    *end = k;
+    return r ? 'R' : 'V';
+}
+
+/* X is dead at line k (see above). */
+static int
+pm_x_dead(char **ln, int nl, int k)
+{
+    if (k >= nl)
+        return 0;
+    return strcmp(ln[k], "\trtl") == 0 || pp_is(ln[k], "ldx") || pp_is(ln[k], "tax")
+        || pp_is(ln[k], "tsx") || pp_is(ln[k], "tyx") || pp_is(ln[k], "plx");
+}
+
+static int
+peephole_pop_merge(char **ln, int nl)
+{
+    int i, done = 0, round;
+
+    /* to the fixed point: a merge can make a new pair, before or at i */
+    for (round = 0; round < 64; round++) {
+        int merged = 0;
+        for (i = 0; i < nl; i++) {
+            int k, k1, k2, n1, n2, adc1, adc2, end1, end2, at1[6], at2[6], keep, x, sum;
+            char *nw;
+
+            adc1 = adc2 = -1;
+            k1 = pm_parse(ln, nl, i, &n1, &adc1, &end1, at1);
+            if (!k1)
+                continue;
+            k2 = pm_parse(ln, nl, end1, &n2, &adc2, &end2, at2);
+            if (!k2)
+                continue;
+            sum = n1 + n2;
+            if (sum > 0x7FFF)
+                continue;
+            /* keep: which sequence's lines stay (its adc rewritten);
+             * x: whether X must be dead after the pair */
+            if (k1 == 'V' && k2 == 'V')
+                keep = 1, x = 0;
+            else if (k1 == 'R' && k2 == 'R')
+                keep = 1, x = 0;
+            else if (k1 == 'R' && k2 == 'V')
+                keep = 2, x = 0;        /* the first tax + the second V */
+            else if (k1 == 'P' && k2 == 'R')
+                keep = 2, x = 0;
+            else if (k1 == 'P' && k2 == 'V')
+                keep = 2, x = 1;
+            else if (k1 == 'V' && k2 == 'P')
+                keep = 1, x = 1;
+            else if (k1 == 'R' && k2 == 'P')
+                keep = 1, x = 1;
+            else
+                continue;               /* P + P, V + R */
+            if (x && !pm_x_dead(ln, nl, end2))
+                continue;
+            if (getenv("QBE_DBG_POP_MERGE"))
+                fprintf(stderr, "pop-merge %c%d + %c%d -> %d\n", k1, n1, k2, n2, sum);
+            nw = emalloc(16);
+            sprintf(nw, "\tadc.w #%d", sum);
+            if (keep == 1) {
+                ln[adc1] = nw;
+                for (k = 0; k < (k2 == 'P' ? 1 : k2 == 'R' ? 6 : 4); k++)
+                    ln[at2[k]] = 0;
+            } else {
+                ln[adc2] = nw;
+                /* the first R keeps its tax (X = the result, as before) */
+                for (k = (k1 == 'R'); k < (k1 == 'P' ? 1 : k1 == 'R' ? 6 : 4); k++)
+                    ln[at1[k]] = 0;
+            }
+            merged++;
+        }
+        if (!merged)
+            break;
+        done += merged;
+    }
+    return done;
+}
+
 static void
 relax_branches(FILE *in, FILE *out)
 {
@@ -13356,6 +13536,16 @@ relax_branches(FILE *in, FILE *out)
             nl = k;
             cap = nl + 1;
         }
+    }
+    /* two stack releases in a row are one: after every rule that removes
+     * lines (a store gone can make two releases adjacent); it reads no
+     * `tcc__lf` and moves nothing between the releases */
+    if (!getenv("QBE_NO_PEEPHOLE") && !getenv("QBE_NO_POP_MERGE")
+        && peephole_pop_merge(ln, nl)) {
+        for (i = k = 0; i < nl; i++)
+            if (ln[i])
+                ln[k++] = ln[i];
+        nl = k;
     }
     /* L2: each table's group becomes its jump before any distance is
      * bounded (the table itself is printed before .ENDS, below) */
